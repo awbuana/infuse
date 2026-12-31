@@ -1,0 +1,105 @@
+namespace infuse.app
+
+priv fn world(url: str) -> str {
+    r#"{"request":[{"name":"a","body":{"method":"GET","url":"URL"}}],"sql":[],"mock":[],"connection":[{"name":"c","body":{"host":"h","port":1,"user":"u","database":"d","tls":"prefer"}}],"environment":[],"test":[],"active":"","runs":[],"calls":[],"history":[]}"#.replace("URL", url)
+}
+/// What the watcher sends: job 0 is the picture.
+priv fn see(mut s: State, url: str) { s.answer(0, true, world(url)) }
+priv fn url(s: State) -> str { s.form[0].fields[1].value.clone() }
+priv fn type_url(mut s: State, text: str) { for f in mut s.form { f.fields[1] = field(text); f.touched = true } }
+
+test "an open request follows the agent until a person edits it" {
+    let s = State.new("m")
+    see(mut s, "one")
+    s.update(Msg.Open { name: "a" })
+    assert url(s) == "one"
+    see(mut s, "two")
+    assert url(s) == "two"
+    type_url(mut s, "mine")
+    see(mut s, "three")
+    assert url(s) == "mine"
+    assert s.stale(s.form[0])
+}
+
+test "an unsaved draft waits while another section is open" {
+    let s = State.new("m")
+    see(mut s, "one")
+    s.update(Msg.Open { name: "a" })
+    type_url(mut s, "mine")
+    s.update(Msg.Go(.Connections))
+    s.update(Msg.Open { name: "c" })
+    assert s.unsaved().len() == 1
+    s.update(Msg.Go(.Requests))
+    assert url(s) == "mine"
+}
+
+test "saving sends the whole request once" {
+    let s = State.new("m")
+    see(mut s, "one")
+    s.update(Msg.Open { name: "a" })
+    type_url(mut s, "mine")
+    s.update(Msg.Save)
+    s.update(Msg.Save)
+    assert s.jobs.len() == 1
+    assert s.jobs[0].name == "desk.request"
+    let args = std.json.Value.parse(s.jobs[0].args) ?? .Null
+    assert infuse.text_at(args, "name", "") == "a"
+    assert infuse.text_at(infuse.at(args, "body"), "url", "") == "mine"
+}
+
+test "a failed save keeps the text and shows why" {
+    let s = State.new("m")
+    see(mut s, "one")
+    s.update(Msg.Open { name: "a" })
+    type_url(mut s, "mine")
+    s.update(Msg.Save)
+    let id = s.jobs[0].id
+    s.answer(id, false, "disk is full")
+    assert url(s) == "mine"
+    assert s.form[0].touched
+    assert s.form[0].error.contains("disk is full")
+}
+
+test "typing during a save stays unsaved" {
+    let s = State.new("m")
+    see(mut s, "one")
+    s.update(Msg.Open { name: "a" })
+    type_url(mut s, "mine")
+    s.update(Msg.Save)
+    type_url(mut s, "mine and more")
+    let id = s.jobs[0].id
+    s.answer(id, true, "{}")
+    assert s.form[0].touched
+    see(mut s, "mine")
+    assert url(s) == "mine and more"
+}
+
+test "the filter looks at any part, in any case, and ends with the section" {
+    let s = State.new("m")
+    assert s.finds("anything")
+    s.search = field(" ORD ")
+    assert s.finds("GET /orders") && !s.finds("users")
+    s.update(Msg.Go(.Mocks))
+    assert s.search.value.is_empty()
+}
+
+priv fn part_of(text: str) -> u64 { Form.of(.Requests, "a", std.json.Value.parse(text) ?? .Null).part }
+
+test "a request opens on the part that says the most" {
+    assert part_of(r#"{"method":"POST","url":"u","body":{"a":1},"query":{"b":"1"}}"#) == 0
+    assert part_of(r#"{"method":"GET","url":"u","query":{"b":"1"},"headers":{"c":"1"}}"#) == 2
+    assert part_of(r#"{"method":"GET","url":"u","headers":{"c":"1"}}"#) == 1
+}
+
+test "sending without an address asks for one" {
+    let s = State.new("m")
+    s.update(Msg.New)
+    s.update(Msg.Go2)
+    assert s.jobs.is_empty() && s.form[0].error == "Type a URL first"
+}
+
+test "copy takes what is on show" {
+    let s = State.new("http://m")
+    s.update(Msg.Copy(1))
+    assert s.clip is .Put { text } && text == "http://m"
+}

@@ -1,0 +1,52 @@
+namespace infuse.app
+
+priv fn shape(b: Block) -> str {
+    match b {
+        .Head { level, bits } => "h$level ${bits_text(bits)}"
+        .Para { bits } => "p ${bits_text(bits)}"
+        .Item { depth, mark, bits } => "i$depth $mark ${bits_text(bits)}"
+        .Quote { bits } => "q ${bits_text(bits)}"
+        .Fence { code } => "f ${code.text()}"
+        .Grid { rows } => "g ${rows.len()}x${rows[0].len()}"
+        .Rule => "r"
+        .Picture { words, file } => "pic $words $file"
+    }
+}
+
+test "Markdown becomes blocks" {
+    let got = ""
+    for b in blocks_of("# Top\n\nOne\ntwo **bold**.\n- a\n  - b\n1. first\n   goes on\n\n> said\n\n| x | y |\n| - | -- |\n| `a|b` | 2 |\n| 3 | 4 |\n\n---\n![A \"shot\"](a.png)\n```sql\nselect 1\n\n# not a title\n```\n####### seven") { got.push("${shape(b)}\n") }
+    assert got.starts_with("h1 Top\np One two bold.\ni0 • a\ni1 • b\ni0 1. first goes on\nq said\ng 3x")
+    assert got.ends_with("r\npic A \"shot\" a.png\nf select 1\n\n# not a title\np ####### seven\n")
+}
+
+test "styles inside a line, and marks that are only text" {
+    let bits = bits_of("a **b** `c_d*` [e](http://x) f_g_h 2 * 3 * 4 \\*no\\* &lt;i&gt; *soft*")
+    assert bits_text(bits) == "a b c_d* e f_g_h 2 * 3 * 4 *no* <i> soft"
+    let (bold, code, link, soft) = ("", "", "", "")
+    for b in bits { if b.bold { bold.push(b.text) }; if b.code { code.push(b.text) }; if b.link { link.push(b.text) }; if b.soft { soft.push(b.text) } }
+    assert bold == "b" && code == "c_d*" && link == "e" && soft == "soft"
+    // Broken marks never lose text.
+    for t in ["**open", "`open", "[open](", "é **ü", "&", "\\", "*", "[]()", "a ``` b"] { assert bits_text(bits_of(t)).len() > 0 || t == "[]()" }
+}
+
+test "every language colors the whole line, in order, without splitting characters" {
+    let c = Code.lit("POST {{mock_url}}/x?q=é\nX-Name: ü {{id}}\n\n{\"a\": \"é\"}", .Http)
+    let sql = Code.lit("SELECT 'é {{x}}' AS n, $1 -- done é\nFROM t WHERE n >= 4.5 AND \"Größe\" = '", .Sql)
+    let sh = Code.lit("curl -X POST 'http://é/{{x}}' # ü", .Shell)
+    for (k, blanks) in [(c, false), (sql, false), (sh, true)] {
+        let text = k.text()
+        for i in 0..k.starts.len() {
+            let end = if i + 1 < k.starts.len() { k.starts[i + 1] - 1 } else { text.len() }
+            let s: str = text[k.starts[i]..end].clone()
+            let at: u64 = 0
+            for p in k.colors(i, s) {
+                assert p.from == at || (blanks && s[at..p.from].trim().is_empty())
+                assert p.to > p.from && p.to <= s.len() && std.text.floor_char_boundary(s, p.to) == p.to
+                at = p.to
+            }
+            assert at == s.len()
+        }
+    }
+    assert sql_inks("select")[0].color == BLUE && sql_inks("selected")[0].color == INK
+}

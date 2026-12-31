@@ -1,0 +1,21 @@
+/// Infuse: API client, mock server, Keycloak mock and Postgres client for people and coding agents.
+Package {
+    name: "infuse"
+    version: "0.1.0"
+    src: "src"
+    entry: "infuse.main"
+    // The Keychain, and std.os.self_path: the bridge starts this same program as the engine.
+    ffi: Ffi {
+        symbols: ["infuse_keychain_*"]
+        common: Link { c_sources: ["src/keychain.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        macos: Link { frameworks: ["CoreFoundation", "Security"] }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

@@ -1,0 +1,22 @@
+namespace infuse.docs
+
+test "file names cannot leave the folder" {
+    assert file_name("../../etc/Create Order!") == "etc-create-order"
+    assert file_name("...") == "page"
+}
+
+test "pictures follow the text once each" {
+    let shot = infuse.with(infuse.with(.Null, "file", infuse.jstr("a.png")), "caption", infuse.jstr("The [first]"))
+    assert render("T", "Hello", [shot.clone()], .Null).contains("Hello\n\n![The (first)](a.png)\n")
+    assert !render("T", "See ![x](a.png)", [shot], .Null).contains("The (first)")
+}
+
+test "a feature's page says how each test went, then shows it" {
+    let run = infuse.parse_json(r##"{"id":3,"at":"2026-01-02T03:04:05.678Z","environment":"local","passed":false,"steps":[{"type":"note","status":"note","spec":{"text":"# Why\n\n```\n# code\n```\n## More"}},{"type":"request","name":"Pay","status":"failed","checks":[{"path":"status","ok":false,"expected":{"lt":500},"actual":503}]}]}"##)?
+    let page = report("Checkout", "", [], [("pays", run), ("later", .Null)])
+    assert page.contains("0 of 2 tests passed") && page.contains("| later | Not run |  |")
+    assert page.contains("| pays | Failed | step 2, Pay: status is 503, expected to be less than 500 |")
+    assert page.contains("Failed on 2026-01-02 03:04:05 UTC (run 3")
+    // A note's headings stay below the test's own, and code is left alone.
+    assert page.contains("## pays\n") && page.contains("\n### Why\n") && page.contains("\n#### More\n") && page.contains("\n# code\n")
+}

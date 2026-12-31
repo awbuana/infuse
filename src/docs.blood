@@ -1,0 +1,288 @@
+/// Markdown pages: the caller's words plus the real data of a test run.
+namespace infuse.docs
+
+priv fn block(mut out: str, lang: str, text: str) {
+    // A fence longer than any run of backticks inside keeps the block closed.
+    let fence = "```"
+    while text.contains(fence) { fence.push("`") }
+    out.push("$fence$lang\n$text\n$fence\n\n")
+}
+
+priv fn pretty(v: std.json.Value) -> str { std.json.format_pretty(v.encode()) ?? v.encode() }
+
+priv fn cell_text(v: std.json.Value) -> str {
+    infuse.display(v).replace("|", "\\|").replace("\n", " ").replace("<", "&lt;")
+}
+
+priv fn table(mut out: str, r: std.json.Value) {
+    let cols = infuse.items(infuse.at(r, "columns"))
+    let rows = infuse.items(infuse.at(r, "rows"))
+    if cols.is_empty() { out.push("Rows affected: ${infuse.display(infuse.at(r, "rows_affected"))}\n\n"); return }
+    out.push("|")
+    for c in cols { out.push(" ${cell_text(c)} |") }
+    out.push("\n|")
+    for _ in cols { out.push(" --- |") }
+    out.push("\n")
+    for i in 0..std.num.min(rows.len(), 20) {
+        out.push("|")
+        for c in cols { out.push(" ${cell_text(infuse.at(rows[i], infuse.display(c)))} |") }
+        out.push("\n")
+    }
+    if rows.len() > 20 { out.push("\n_${rows.len() - 20} more rows not shown._\n") }
+    out.push("\n")
+}
+
+priv fn when(run: std.json.Value) -> str {
+    let at = infuse.text_at(run, "at", "")
+    if at.len() >= 19 && at.ends_with("Z") { at = "${at[0..10]} ${at[11..19]} UTC" }
+    "$at (run ${infuse.display(infuse.at(run, "id"))}, environment `${infuse.text_at(run, "environment", "")}`)"
+}
+
+/// A note's text with its headings pushed down, so that the largest stands beside the steps.
+priv fn under(text: str, level: str) -> str {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(l.clone()) }
+    let least: u64 = 9
+    for round in 0..2u64 {
+        let code = false
+        for l in mut lines {
+            if l.trim_start().starts_with("```") { code = !code }
+            let n: u64 = 0
+            while n < l.len() && l.byte(n) == '#' { n += 1 }
+            if code || n == 0 || n > 6 || n >= l.len() || l.byte(n) != ' ' { continue }
+            if round == 0 { least = std.num.min(least, n) }
+            else if least < level.len() { l = "${"######"[0..std.num.min(n + level.len() - least, 6)]}${l[n..]}" }
+        }
+    }
+    let out = ""
+    for i in 0..lines.len() { if i > 0 { out.push("\n") }; out.push(lines[i]) }
+    out
+}
+
+/// What a run did, step by step, under headings of `level`.
+priv fn steps(mut out: str, run: std.json.Value, level: str) {
+    let only = infuse.num_at(run, "only", 0)
+    if only > 0 { out.push("_Only step $only ran this time. The other results are from an earlier run._\n\n") }
+    let n: u64 = 0
+    for s in infuse.items(infuse.at(run, "steps")) {
+        let kind = infuse.text_at(s, "type", "")
+        if kind == "note" { out.push("${under(infuse.text_at(infuse.at(s, "spec"), "text", "").trim(), level)}\n\n"); continue }
+        // Clearing the call log is housekeeping, not something a reader needs.
+        if kind == "reset_mocks" && infuse.text_at(s, "status", "") == "passed" { continue }
+        n += 1
+        out.push("$level $n. ${infuse.text_at(s, "name", "")}\n\n")
+        let status = infuse.text_at(s, "status", "")
+        if status != "passed" { out.push("**Status:** $status\n\n") }
+        let error = infuse.text_at(s, "error", "")
+        if !error.is_empty() { out.push("**Error:** ${cell_text(infuse.jstr(error))}\n\n") }
+        let r = infuse.at(s, "result")
+        match kind {
+            "request" if !r.is_null() => {
+                out.push("**Request**\n\n")
+                block(mut out, "http", http_text(infuse.at(r, "request")))
+                out.push("**Response:** ${infuse.display(infuse.at(r, "status"))} in ${infuse.display(infuse.at(r, "duration_ms"))} ms\n\n")
+                let got = infuse.at(r, "body")
+                if got.is_str() { block(mut out, "text", infuse.display(got)) } else if !got.is_null() { block(mut out, "json", pretty(got)) }
+            }
+            "sql" if !r.is_null() => {
+                block(mut out, "sql", infuse.text_at(r, "sql", ""))
+                table(mut out, r)
+            }
+            "token" if !r.is_null() => {
+                out.push("**Token claims**\n\n")
+                block(mut out, "json", pretty(infuse.at(r, "claims")))
+            }
+            "mock_calls" if !r.is_null() => {
+                for c in infuse.items(infuse.at(r, "calls")) {
+                    block(mut out, "http", http_text(c))
+                    break
+                }
+            }
+            "mock" if !r.is_null() => out.push("${infuse.text_at(r, "ok", "")}\n\n")
+            _ => ()
+        }
+        let checks = infuse.items(infuse.at(s, "checks"))
+        if !checks.is_empty() {
+            out.push("| Check | Expected | Actual | Result |\n| --- | --- | --- | --- |\n")
+            for c in checks {
+                let ok = if infuse.bool_at(c, "ok", false) { "Pass" } else { "Fail" }
+                out.push("| `${infuse.text_at(c, "path", "")}` | ${cell_text(infuse.at(c, "expected"))} | ${cell_text(infuse.at(c, "actual"))} | $ok |\n")
+            }
+            out.push("\n")
+        }
+    }
+}
+
+/// A request or a mock call as HTTP text.
+pub fn http_text(q: std.json.Value) -> str {
+    let sent = "${std.text.ascii_upper_str(infuse.text_at(q, "method", "GET"))} ${infuse.text_at(q, "url", infuse.text_at(q, "path", ""))}"
+    let query = infuse.members(infuse.at(q, "query"))
+    for i in 0..query.len() { sent.push("${if i == 0 && !sent.contains("?") { "?" } else { "&" }}${query[i].0}=${infuse.display(query[i].1)}") }
+    for (k, v) in infuse.members(infuse.at(q, "headers")) { sent.push("\n$k: ${infuse.display(v)}") }
+    let body = infuse.at(q, "body")
+    if !body.is_null() { sent.push("\n\n${if body.is_str() { infuse.display(body) } else { pretty(body) }}") }
+    sent
+}
+
+/// The page for one run. `shots` are `{file, caption}`.
+pub fn render(title: str, text: str, shots: Vec<std.json.Value>, run: std.json.Value) -> str {
+    let out = head(title, text, shots)
+    if run.is_null() { return out }
+    let result = if infuse.bool_at(run, "passed", false) { "Passed" } else { "Failed" }
+    out.push("**Result:** $result on ${when(run)}\n\n")
+    steps(mut out, run, "##")
+    out
+}
+
+priv fn head(title: str, text: str, shots: Vec<std.json.Value>) -> str {
+    let out = "# $title\n\n"
+    if !text.is_empty() { out.push("${text.trim()}\n\n") }
+    for s in shots {
+        let file = infuse.text_at(s, "file", "")
+        // The writer already placed this one.
+        if text.contains("($file)") { continue }
+        let words = infuse.text_at(s, "caption", "").replace("\n", " ").replace("\\", "").replace("[", "(").replace("]", ")")
+        out.push("![$words]($file)\n\n")
+    }
+    out
+}
+
+/// The page for a feature: how every test went, then each one in full. A test that never ran has a null run.
+pub fn report(title: str, text: str, shots: Vec<std.json.Value>, tests: Vec<(str, std.json.Value)>) -> str {
+    let out = head(title, text, shots)
+    let good: u64 = 0
+    for (_, r) in tests { if infuse.bool_at(r, "passed", false) { good += 1 } }
+    out.push("**Result:** $good of ${tests.len()} tests passed\n\n| Test | Result | Why |\n| --- | --- | --- |\n")
+    for (n, r) in tests {
+        let word = if r.is_null() { "Not run" } else if infuse.bool_at(r, "passed", false) { "Passed" } else { "Failed" }
+        out.push("| ${cell_text(infuse.jstr(n))} | $word | ${cell_text(infuse.jstr(infuse.suite.reason(r)))} |\n")
+    }
+    out.push("\n")
+    for (n, r) in tests {
+        if r.is_null() { continue }
+        out.push("## $n\n\n")
+        let about = infuse.text_at(r, "description", "")
+        if !about.is_empty() { out.push("$about\n\n") }
+        out.push("**Result:** ${if infuse.bool_at(r, "passed", false) { "Passed" } else { "Failed" }} on ${when(r)}\n\n")
+        steps(mut out, r, "###")
+    }
+    out
+}
+
+/// Turns a title into a safe file name; it can never leave the docs folder.
+pub fn file_name(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push(s[i..i + 1]) }
+        else if c >= 'A' && c <= 'Z' {
+            let low = std.text.ascii_lower_str(s[i..i + 1].clone())
+            out.push(low)
+        }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "page" } else { out }
+}
+
+pub fn folder() -> str needs { sql.Db } fails { infuse.Fail } {
+    let dir = infuse.text_at(infuse.store.find("setting", "docs")? ?? .Null, "dir", "")
+    if dir.is_empty() { fail infuse.Fail { why: "no docs folder is set. Ask the person to choose one with: infuse docs-dir PATH" } }
+    dir
+}
+
+/// The pictures a page lists, each checked to be a PNG in the docs folder.
+priv fn pictures(dir: str, list: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs } fails { infuse.Fail } {
+    if !list.is_null() && !list.is_array() { fail infuse.Fail { why: "'screenshots' must be a list" } }
+    let out: Vec<std.json.Value> = []
+    for x in infuse.items(list) {
+        let given = if x.is_str() { infuse.display(x) } else { infuse.need_text(x, "file")? }
+        let base = if given.ends_with(".png") { given[0..given.len() - 4].clone() } else { given.clone() }
+        // The same rule as for new files, so a name can never point outside the folder.
+        let file = "${file_name(base)}.png"
+        if !(std.sys.Fs.exists(std.path.join(dir, file)) ?? false) { fail infuse.Fail { why: "there is no picture '$given' in $dir. Take it with the screenshot tool first" } }
+        let words = infuse.text_at(x, "caption", file_name(base).replace("-", " "))
+        out.push(infuse.with(infuse.with(.Null, "file", infuse.jstr(file)), "caption", infuse.jstr(words)))
+    }
+    out
+}
+
+priv fn print_of(page: str) -> str {
+    let h = std.crypto.Sha256.new()
+    let raw = std.bytes.of_str(page)
+    h.update(raw.view_of())
+    let out = ""
+    for b in h.finish() { out.push("${b.to_u64()}.") }
+    out
+}
+
+/// Writes a page and remembers what it was made from, so it can be made again.
+pub fn write(setup: infuse.Setup, args: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Fs, std.sys.Clock, infuse.keychain.Sys } fails { infuse.Fail } {
+    let dir = folder()?
+    let title = infuse.need_text(args, "title")?
+    let text = infuse.text_at(args, "text", "")
+    let shots = pictures(dir, infuse.at(args, "screenshots"))?
+    let id = infuse.num_at(args, "run_id", 0)
+    let (project, feature) = (infuse.text_at(args, "project", ""), infuse.text_at(args, "feature", ""))
+    let about = infuse.with(infuse.with(infuse.with(.Null, "title", infuse.jstr(title)), "text", infuse.jstr(text)), "screenshots", infuse.list_of(shots))
+    let page = ""
+    if id > 0 {
+        let run = infuse.store.event("run", id)?
+        page = render(title, text, shots, run)
+        about = infuse.with(infuse.with(about, "test", infuse.at(run, "test")), "run_id", infuse.jnum(id))
+        project = infuse.text_at(run, "project", "")
+        feature = infuse.text_at(run, "feature", "")
+        about = infuse.with(about, "passed", infuse.at(run, "passed"))
+    } else if !project.is_empty() || !feature.is_empty() {
+        let tests: Vec<(str, std.json.Value)> = []
+        let good = true
+        for (n, _) in infuse.suite.cases(project, feature)? {
+            let r = infuse.store.last_run(n, true)? ?? .Null
+            if !infuse.bool_at(r, "passed", false) { good = false }
+            tests.push((n.clone(), r))
+        }
+        page = report(title, text, shots, tests)
+        about = infuse.with(about, "passed", infuse.jbool(good))
+    } else { page = render(title, text, shots, .Null) }
+    about = infuse.with(infuse.with(about, "project", infuse.jstr(project)), "feature", infuse.jstr(feature))
+    let secrets = infuse.store.secret_values(setup)?
+    page = infuse.hide(page, secrets)
+    let base = infuse.text_at(args, "file", title)
+    if base.ends_with(".md") { base = base[0..base.len() - 3].clone() }
+    let file = "${file_name(base)}.md"
+    let path = std.path.join(dir, file)
+    std.sys.Fs.make_dir_all(dir) ?? fail infuse.Fail { why: "cannot create $dir" }
+    std.sys.write_text(path, page) ?? fail infuse.Fail { why: "cannot write $path" }
+    infuse.store.put("doc", file, infuse.with(infuse.mask(about, secrets, false), "print", infuse.jstr(print_of(page))))?
+    let o = std.json.object()
+    o.push("path", infuse.jstr(path))
+    o.push("bytes", infuse.jnum(page.len()))
+    o.finish()
+}
+
+/// A page Infuse wrote, as it is on disk now.
+pub fn read(file: str) -> std.json.Value needs { sql.Db, std.sys.Fs } fails { infuse.Fail } {
+    let about = infuse.store.get("doc", file)?
+    let path = std.path.join(folder()?, file)
+    let text = std.sys.Fs.read_text(path) ?? fail infuse.Fail { why: "there is no $file in the docs folder any more" }
+    let o = infuse.with(infuse.with(about, "name", infuse.jstr(file)), "page", infuse.jstr(text))
+    infuse.with(infuse.with(o, "dir", infuse.jstr(folder()?)), "edited", infuse.jbool(print_of(text) != infuse.text_at(about, "print", "")))
+}
+
+/// Runs a page's tests again and writes the page anew, with the same words.
+pub fn refresh(setup: infuse.Setup, file: str) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let now = read(file)?
+    if infuse.bool_at(now, "edited", false) { fail infuse.Fail { why: "$file was edited by hand since Infuse wrote it, so it was left alone. Run its tests under Tests instead" } }
+    let args = infuse.with(.Null, "file", infuse.jstr(file))
+    for k in ["title", "text", "screenshots"] { args = infuse.with(args, k, infuse.at(now, k)) }
+    let name = infuse.text_at(now, "test", "")
+    let (project, feature) = (infuse.text_at(now, "project", ""), infuse.text_at(now, "feature", ""))
+    if !name.is_empty() {
+        args = infuse.with(args, "run_id", infuse.at(infuse.suite.run(setup, name, infuse.store.get("test", name)?, .Null, 0)?, "id"))
+    } else if !project.is_empty() || !feature.is_empty() {
+        let _ = infuse.suite.run_all(setup, project, feature, .Null)?
+        args = infuse.with(infuse.with(args, "project", infuse.jstr(project)), "feature", infuse.jstr(feature))
+    } else { fail infuse.Fail { why: "this page has no tests to run" } }
+    write(setup, args)?
+}

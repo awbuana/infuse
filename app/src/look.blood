@@ -1,0 +1,324 @@
+/// The window's look: its colors, and every control built from them. Dark, soft corners, one blue
+/// accent for the one main action on a page, and color elsewhere only where it means something.
+/// Inspired by Arc UI (uiarc.dev).
+namespace infuse.app
+
+const BG: u32 = 0x0e0e0f
+const CARD: u32 = 0x161617
+const RAISED: u32 = 0x262628
+const LINED: u32 = 0x2a2a2d
+const INK: u32 = 0xededee
+const MUTED: u32 = 0xacacb1
+const FAINT: u32 = 0x85858b
+const ACCENT: u32 = 0x2f6fe0
+const BLUE: u32 = 0x82b1ff
+const GREEN: u32 = 0x6fd08c
+const AMBER: u32 = 0xe8b45a
+const RED: u32 = 0xff8a80
+const VIOLET: u32 = 0xc4a7ff
+
+/// Height of every button, field and picker.
+const CTL: f32 = 32.0
+/// A small label and the gap under it.
+const CAPTION: f32 = 19.0
+/// Between the parts of a page.
+const GAP: f32 = 12.0
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+fn muted() -> ui.Color { rgb(MUTED) }
+fn ink() -> ui.Color { rgb(INK) }
+
+@derive(Copy, Eq)
+enum Tone { Plain, Blue, Green, Amber, Red }
+
+fn Tone.color(t: Tone) -> ui.Color { rgb(match t { .Plain => MUTED, .Blue => BLUE, .Green => GREEN, .Amber => AMBER, .Red => RED }) }
+
+fn method_color(m: str) -> ui.Color {
+    rgb(match m { "GET" => GREEN, "POST" => BLUE, "PUT" => AMBER, "PATCH" => VIOLET, "DELETE" => RED, _ => MUTED })
+}
+
+fn status_tone(code: u64) -> Tone { if code >= 500 { .Red } else if code >= 400 { .Amber } else if code >= 300 { .Blue } else { .Green } }
+
+/// One line of text.
+fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+/// One line that takes the room there is and is cut at the edge.
+fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), pad: ui.Insets.zero() })
+    let one: str = text.replace("\n", " ").clone()
+    v.text_box(key, one, .Fill, .Fixed(size + 6.0), st)
+}
+
+fn caption(mut v: ui.View<Msg>, text: str) {
+    v.row("caption", ui.Box { h: .Fixed(CAPTION - 4.0), align: .Center }) { mut v => line(mut v, "t", text, 11.0, ui.FACE_MEDIUM, muted()) }
+}
+
+fn hint(mut v: ui.View<Msg>, text: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(FAINT)), pad: ui.Insets.xy(10.0, 6.0) })
+    v.text_box("hint", text, .Fill, .Hug, st)
+}
+
+fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    v.system_symbol(key, symbol, size + 4.0, size, ui.FACE_MEDIUM, .Color { color })
+}
+
+@derive(Copy, Eq)
+enum Kind { Main, Plain, Ghost, Danger }
+
+struct Press { kind: Kind = .Plain, icon: str = "", keys: str = "", off: bool = false, busy: bool = false }
+
+/// A button. While `busy` it shows a spinner, keeps its size and takes no clicks. Its width glides
+/// when the label changes, as from Save to Saved.
+fn button(mut v: ui.View<Msg>, key: str, label: str, p: Press, move msg: Msg) {
+    let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let small = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    let has = !p.icon.is_empty() || p.busy
+    let want = std.f32.ceil(v.measure_text(label, font)) + 26.0
+    if has { want += 21.0 }
+    if !p.keys.is_empty() { want += std.f32.ceil(v.measure_text(p.keys, small)) + 8.0 }
+    let w = v.spring("w.$key", want, motion.SNAP)
+    let (bg, over, down, edge, fg): (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color) = match p.kind {
+        .Main => (rgb(ACCENT), rgb(0x3b7bec), rgb(0x2862ca), rgb(ACCENT), rgb(0xffffff))
+        .Plain => (rgb(0x1e1e20), rgb(RAISED), rgb(0x2e2e31), rgb(LINED), ink())
+        .Ghost => (ui.Color.clear(), rgb(0x222224), rgb(0x2a2a2c), ui.Color.clear(), muted())
+        .Danger => (rgb(0x3a1f1f), rgb(0x472524), rgb(0x532b29), rgb(0x57302e), rgb(RED))
+    }
+    let idle = p.off || p.busy
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(CTL) }) { mut v =>
+        if idle {
+            let _ = move msg
+            let st = v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(edge), radius: 10.0, opacity: if p.off { 0.45 } else { 1.0 } })
+            v.rect("face", ui.Box { style: st, w: .Fill, h: .Fill })
+            v.describe(ui.DISABLED, "")
+        } else {
+            let id = v.scope_id().child("go")
+            let st = v.style(ui.Style {
+                bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(down), border_w: 1.0, border: .Some(edge), radius: 10.0
+                pad: ui.Insets.zero(), focus_for: id, transition: .Curve(motion.SWIFT.enter)
+            })
+            v.button_box("go", "", .Fill, .Fill, st, move msg)
+        }
+        v.describe_label(label)
+        let dim = v.style(ui.Style { opacity: if p.off { 0.5 } else { 1.0 }, clip_children: true })
+        v.row("face2", ui.Box { style: dim, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if p.busy { v.spacer("sl", .Fixed(1.0), .Fixed(1.0)); ui.kit.spinner(mut v, "spin", 13.0, fg) } else if has { icon(mut v, "i", p.icon, 12.0, fg) }
+            say(mut v, "t", label, 13.0, ui.FACE_MEDIUM, fg)
+            if !p.keys.is_empty() { say(mut v, "k", p.keys, 11.0, ui.FACE_MEDIUM, fg.with_alpha(0.65)) }
+        }
+    }
+}
+
+/// A square button with only a symbol. `label` is read out, and shown while the pointer rests on it.
+fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, color: ui.Color, busy: bool, move msg: Msg) {
+    let side: f32 = 28.0
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        let id = v.scope_id().child("go")
+        let over = v.is_hovered(id)
+        if busy { let _ = move msg } else {
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(0x313134)), radius: 8.0, pad: ui.Insets.zero(), focus_for: id, transition: .Curve(motion.SWIFT.enter) })
+            v.button_box("go", "", .Fill, .Fill, st, move msg)
+            v.describe_label(label)
+        }
+        v.col("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if busy { ui.kit.spinner(mut v, "spin", 13.0, color) } else { icon(mut v, "i", symbol, 12.0, if over { ink() } else { color }) }
+        }
+    }
+}
+
+/// A small rounded label for a state.
+fn pill(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, symbol: str) {
+    let c = tone.color()
+    let st = v.style(ui.Style { bg: .Some(if tone == .Plain { rgb(RAISED) } else { ui.Color.over_srgb(rgb(CARD), c, 0.15) }), corners: .Capsule, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(19.0), gap: 4.0, align: .Center }) { mut v =>
+        if !symbol.is_empty() { icon(mut v, "i", symbol, 9.0, c) }
+        say(mut v, "t", label, 11.0, ui.FACE_MEDIUM, c)
+    }
+}
+
+/// Picks one of a few. The plate behind the choice slides to it.
+fn segs(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, pick: |u64| -> Msg) {
+    let wide: Vec<f32> = []
+    let all: f32 = 6.0
+    let before: f32 = 0.0
+    for i in 0..labels.len() {
+        let w = std.f32.ceil(v.measure_text(labels[i], ui.Font.sized(12.0, ui.FACE_MEDIUM))) + 24.0
+        if i < choice { before += w }
+        wide.push(w)
+        all += w
+    }
+    let st = v.style(ui.Style { radius: 10.0, pad: ui.Insets.all(3.0), bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(rgb(LINED)) })
+    v.stack(key, ui.Box { style: st, w: .Fixed(all), h: .Fixed(CTL) }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if choice < labels.len() {
+                v.spacer("left", .Fixed(before), .Fill)
+                let on = v.style(ui.Style { radius: 7.0, transition: .Curve(motion.SNAP.enter), bg: .Some(rgb(RAISED)) })
+                v.rect("choice", ui.Box { style: on, w: .Fixed(wide[choice]), h: .Fill })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..labels.len() {
+                let id = v.scope_id().child(labels[i])
+                let on = i == choice
+                let it = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), focus_for: id, radius: 7.0, pad: ui.Insets.zero(), bg: .Some(ui.Color.clear()), color: .Some(if on { ink() } else { rgb(FAINT) }), hover_color: .Some(ink()) })
+                v.button_box(labels[i], labels[i], .Fixed(wide[i]), .Fill, it, pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}
+
+/// A one-line field. `left` and `right` keep its text clear of what is drawn over its ends.
+fn input(mut v: ui.View<Msg>, key: str, label: str, hint: str, f: ui.TextField, size: f32, left: f32, right: f32, send: |move ui.FieldChange| -> Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left, top: 6.0, right, bottom: 6.0 }, radius: 10.0, focus_for: id, border_w: 1.0
+        bg: .Some(rgb(BG)), border: .Some(rgb(LINED))
+        color: .Some(if f.value.is_empty() { rgb(FAINT) } else { ink() }), caret_ink: .Some(rgb(BLUE)), font: ui.Font.sized(size, ui.FACE_REGULAR)
+    })
+    v.text_field(key, hint, f, ui.FieldSpec { style: st, h: .Fixed(CTL) }) { move change => send(move change) }
+    v.describe_label(label)
+}
+
+/// A named one-line field of the open editor. `hint` shows faintly while it is empty.
+fn entry(mut v: ui.View<Msg>, f: Form, ix: u64, label: str, hint: str, w: ui.Sizing) {
+    v.col("f$ix", ui.Box { w, h: .Fixed(CAPTION + CTL), gap: 4.0 }) { mut v =>
+        caption(mut v, label)
+        input(mut v, "in", label, hint, f.fields[ix], 13.0, 10.0, 10.0) { move change => Msg.Field { ix, change: move change } }
+    }
+}
+
+/// A named text box of the open editor.
+fn box(mut v: ui.View<Msg>, s: State, f: Form, ix: u64, label: str, hint: str, h: ui.Sizing) {
+    v.col("c$ix", ui.Box { h, gap: 4.0 }) { mut v =>
+        caption(mut v, label)
+        area(mut v, s, f, ix, label, hint, .Fill)
+    }
+}
+
+/// The same without its name above it.
+fn area(mut v: ui.View<Msg>, s: State, f: Form, ix: u64, label: str, hint: str, h: ui.Sizing) {
+    code(mut v, "in$ix", label, hint, f.codes[ix], s.cw, h) { move event => Msg.Typed { ix, event: move event } }
+}
+
+fn choice(mut v: ui.View<Msg>, f: Form, ix: u64, label: str, options: [str]) {
+    v.col("p$ix", ui.Box { w: .Hug, h: .Fixed(CAPTION + CTL), gap: 4.0 }) { mut v =>
+        caption(mut v, label)
+        segs(mut v, "in", options, f.picks[ix]) { n => Msg.Pick { ix, n } }
+    }
+}
+
+/// The method and the address it goes to, as one control. The menu hangs over the page.
+fn address(mut v: ui.View<Msg>, s: State, f: Form, options: [str], label: str, hint: str) {
+    v.stack("address", ui.Box { h: .Fixed(CTL) }) { mut v =>
+        let now = options[f.picks[0]]
+        input(mut v, "in", label, hint, f.fields[1], 13.0, 110.0, 10.0) { move change => Msg.Field { ix: 1, change: move change } }
+        v.row("over", ui.Box { h: .Fixed(CTL), align: .Center }) { mut v =>
+        v.col("method", ui.Box { w: .Fixed(98.0), h: .Fixed(CTL), gap: 6.0 }) { mut v =>
+            v.stack("trigger", ui.Box { h: .Fixed(CTL) }) { mut v =>
+                let id = v.scope_id().child("go")
+                let t = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x1c1c1e)), pressed_bg: .Some(rgb(RAISED)), radius: 10.0, pad: ui.Insets.zero(), focus_for: id })
+                v.button_box("go", "", .Fill, .Fill, t, Msg.Menu)
+                v.describe_label("Method, $now")
+                let p = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+                v.row("face", ui.Box { style: p, h: .Fill, align: .Center }) { mut v =>
+                    v.decorative()
+                    line(mut v, "t", now, 12.0, ui.FACE_SEMIBOLD, method_color(now))
+                    icon(mut v, "c", if s.menu { "chevron.up" } else { "chevron.down" }, 9.0, rgb(FAINT))
+                }
+            }
+            if s.menu {
+                let m = v.style(ui.Style {
+                    pad: ui.Insets.all(4.0), radius: 12.0, border_w: 1.0, bg: .Some(rgb(0x1c1c1e)), border: .Some(rgb(0x343437))
+                    shadow_blur: 18.0, shadow_dy: 8.0, shadow_alpha: 0.45, overlay: true, blocks_input: false, fade_enter: true
+                })
+                v.col("menu", ui.Box { w: .Fixed(128.0), gap: 1.0, style: m }) { mut v =>
+                    for i in 0..options.len() {
+                        let id = v.scope_id().child(options[i])
+                        let on = i == f.picks[0]
+                        let it = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, focus_for: id
+                            bg: .Some(if on { rgb(RAISED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(RAISED)), color: .Some(method_color(options[i])) })
+                        v.button_box(options[i], options[i], .Fill, .Fixed(28.0), it, Msg.Pick { ix: 0, n: i })
+                        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    }
+                }
+            }
+        }
+        let d = v.style(ui.Style { bg: .Some(rgb(LINED)) })
+        v.rect("div", ui.Box { style: d, w: .Fixed(1.0), h: .Fixed(18.0) })
+        }
+    }
+}
+
+/// A message that stays until it is dealt with.
+fn alert(mut v: ui.View<Msg>, key: str, tone: Tone, title: str, text: str, act: str, move msg: Msg) {
+    let c = tone.color()
+    let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(rgb(CARD), c, 0.07)), border_w: 1.0, border: .Some(ui.Color.over_srgb(rgb(CARD), c, 0.22)), radius: 12.0, pad: ui.Insets.xy(12.0, 10.0) })
+    v.row(key, ui.Box { style: st, gap: 10.0, align: .Center }) { mut v =>
+        icon(mut v, "i", match tone { .Red => "exclamationmark.circle", .Amber => "exclamationmark.triangle", .Green => "checkmark.circle", _ => "info.circle" }, 14.0, c)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            if !title.is_empty() { say(mut v, "t", title, 13.0, ui.FACE_MEDIUM, ink()) }
+            let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(muted()), pad: ui.Insets.zero() })
+            if !text.is_empty() { v.text_box("m", text, .Fill, .Hug, small) }
+        }
+        if act.is_empty() { let _ = move msg } else { button(mut v, "act", act, Press {}, move msg) }
+    }
+}
+
+/// What a place shows while it has nothing: why, and what to do about it.
+fn empty(mut v: ui.View<Msg>, symbol: str, title: str, text: str, act: str, move msg: Msg) {
+    v.col("empty", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(0x1e1e20)), border_w: 1.0, border: .Some(rgb(LINED)), radius: 12.0 })
+        v.col("icon", ui.Box { style: st, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v => icon(mut v, "i", symbol, 16.0, muted()) }
+        v.spacer("a", .Fixed(1.0), .Fixed(4.0))
+        say(mut v, "t", title, 14.0, ui.FACE_MEDIUM, ink())
+        if !text.is_empty() { say(mut v, "m", text, 12.0, ui.FACE_REGULAR, rgb(FAINT)) }
+        if act.is_empty() { let _ = move msg } else { v.spacer("b", .Fixed(1.0), .Fixed(6.0)); button(mut v, "act", act, Press {}, move msg) }
+    }
+}
+
+/// The framed place where an answer will appear.
+fn waiting_room(mut v: ui.View<Msg>, busy: bool, symbol: str, text: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(rgb(LINED)), radius: 10.0 })
+    v.col("room", ui.Box { style: st, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        if busy { ui.kit.spinner(mut v, "spin", 18.0, muted()) } else { icon(mut v, "i", symbol, 16.0, rgb(FAINT)); say(mut v, "t", text, 12.0, ui.FACE_REGULAR, rgb(FAINT)) }
+    }
+}
+
+/// The start of every row in a list: its background, and what a click does.
+fn row(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style {
+        radius: 9.0, pad: ui.Insets.xy(10.0, 7.0), clip_children: true
+        bg: .Some(if on { rgb(0x232325) } else { ui.Color.clear() }), hover_bg: .Some(rgb(if on { 0x232325 } else { 0x1a1a1c })), pressed_bg: .Some(rgb(RAISED))
+    })
+    v.col(key, ui.Box { style: st, gap: 2.0 }) { mut v =>
+        v.on_click(move msg)
+        body(mut v)
+    }
+}
+
+/// A question over the whole window. Escape and a click outside answer no.
+fn dialog(mut v: ui.View<Msg>, title: str, body: |mut ui.View<Msg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.6)), fade_enter: true })
+    v.stack("ask", ui.Box { style: scrim, w: .Fill, h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(Msg.Ask(.Nothing))
+        v.decorative()
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(0x1a1a1c)), border_w: 1.0, border: .Some(rgb(0x343437)), radius: 16.0, pad: ui.Insets.all(20.0), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.5 })
+            v.col("panel", ui.Box { style: st, w: .Fixed(400.0), gap: 8.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, Msg.Ask(.Nothing))
+                let big = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(ink()), pad: ui.Insets.zero() })
+                v.text_box("title", title, .Fill, .Hug, big)
+                body(mut v)
+            }
+        }
+    }
+}

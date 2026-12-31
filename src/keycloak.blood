@@ -1,0 +1,259 @@
+/// A stand-in for Keycloak's token endpoints. It has no login page. TEST USE ONLY.
+namespace infuse.keycloak
+
+priv fn bad(e: infuse.rsa.Failed) -> infuse.Fail { infuse.Fail { why: "signing: ${e.why}" } }
+
+/// This workspace's signing key, made on first use.
+pub fn key() -> infuse.rsa.Key needs { sql.Db, std.sys.Clock, std.sys.Random } fails { infuse.Fail } {
+    if infuse.store.find("internal", "keycloak_key")? is .Some(v) {
+        return infuse.rsa.Key { n: infuse.need_text(v, "n")?, d: infuse.need_text(v, "d")? }
+    }
+    let k = infuse.rsa.generate() catch { e => fail bad(e) }
+    let o = std.json.object()
+    o.push("n", infuse.jstr(k.n))
+    o.push("d", infuse.jstr(k.d))
+    infuse.store.put("internal", "keycloak_key", o.finish())?
+    k
+}
+
+/// Saves a realm: `{realm, token_seconds, clients: [{id, secret}], users: [{username, password, ...}]}`.
+pub fn configure(spec: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock } fails { infuse.Fail } {
+    let realm = infuse.need_text(spec, "realm")?
+    if realm.contains("/") || realm.contains(" ") { fail infuse.Fail { why: "'realm' cannot contain / or spaces" } }
+    for c in infuse.items(infuse.at(spec, "clients")) { let _ = infuse.need_text(c, "id")? }
+    for u in infuse.items(infuse.at(spec, "users")) { let _ = infuse.need_text(u, "username")? }
+    infuse.store.put("realm", realm, spec)?
+    spec.clone()
+}
+
+priv fn find_by(list: std.json.Value, field: str, name: str) -> Option<std.json.Value> {
+    for x in infuse.items(list) { if infuse.text_at(x, field, "") == name { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn roles_value(u: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let r = infuse.at(u, "roles")
+    o.push("roles", if r.is_array() { r } else { infuse.list_of([]) })
+    o.finish()
+}
+
+/// Access, refresh and ID tokens for a user, or for the client itself when `username` is empty.
+/// `lifetime` in seconds may be negative, which gives an expired token.
+pub fn issue(issuer: str, realm: std.json.Value, client_id: str, username: str, lifetime: i64, extra: std.json.Value) -> std.json.Value
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { infuse.Fail } {
+    let k = key()?
+    let now = std.time.wall_ns() / 1000000000
+    let user: std.json.Value = .Null
+    if !username.is_empty() {
+        user = find_by(infuse.at(realm, "users"), "username", username) ?? fail infuse.Fail { why: "realm has no user '$username'" }
+    }
+    let name = if username.is_empty() { "service-account-$client_id" } else { username.clone() }
+    let sub = infuse.text_at(user, "id", stable_id("$issuer/$name"))
+    let session = (std.Uuid.v4() ?? fail infuse.Fail { why: "no system randomness" }).text()
+    let c = std.json.object()
+    c.push("exp", std.json.Value.from_i64(now + lifetime))
+    c.push("iat", std.json.Value.from_i64(now + std.num.min(lifetime - 1, 0)))
+    c.push("jti", infuse.jstr((std.Uuid.v4() ?? fail infuse.Fail { why: "no system randomness" }).text()))
+    c.push("iss", infuse.jstr(issuer))
+    let aud = infuse.at(realm, "audience")
+    c.push("aud", if aud.is_null() { infuse.jstr("account") } else { aud })
+    c.push("sub", infuse.jstr(sub))
+    c.push("typ", infuse.jstr("Bearer"))
+    c.push("azp", infuse.jstr(client_id))
+    c.push("sid", infuse.jstr(session))
+    c.push("scope", infuse.jstr("openid email profile"))
+    c.push("realm_access", roles_value(user))
+    let own = infuse.at(user, "client_roles")
+    if own.is_object() {
+        let ra = std.json.object()
+        for (cl, rs) in infuse.members(own) {
+            let o = std.json.object()
+            o.push("roles", rs.clone())
+            ra.push(cl, o.finish())
+        }
+        c.push("resource_access", ra.finish())
+    }
+    c.push("preferred_username", infuse.jstr(name))
+    for f in ["email", "given_name", "family_name", "name"] {
+        let v = infuse.at(user, f)
+        if !v.is_null() { c.push(f.clone(), v) }
+    }
+    if !infuse.at(user, "email").is_null() { c.push("email_verified", infuse.jbool(true)) }
+    let claims = c.finish()
+    for (n, v) in infuse.members(infuse.at(user, "claims")) { claims = infuse.with(claims, n, v) }
+    for (n, v) in infuse.members(extra) { claims = infuse.with(claims, n, v) }
+    let out = std.json.object()
+    out.push("access_token", infuse.jstr(sign(k, claims)?))
+    out.push("expires_in", std.json.Value.from_i64(std.num.max(lifetime, 0)))
+    if !username.is_empty() {
+        let refresh = infuse.with(infuse.with(claims, "typ", infuse.jstr("Refresh")), "exp", std.json.Value.from_i64(now + 1800))
+        refresh = infuse.with(refresh, "aud", infuse.jstr(issuer))
+        out.push("refresh_token", infuse.jstr(sign(k, refresh)?))
+        out.push("refresh_expires_in", infuse.jnum(1800))
+        let id = infuse.with(infuse.with(claims, "typ", infuse.jstr("ID")), "aud", infuse.jstr(client_id))
+        out.push("id_token", infuse.jstr(sign(k, id)?))
+    }
+    out.push("token_type", infuse.jstr("Bearer"))
+    out.push("not-before-policy", infuse.jnum(0))
+    out.push("session_state", infuse.jstr(session))
+    out.push("scope", infuse.jstr("openid email profile"))
+    out.push("claims", claims)
+    out.finish()
+}
+
+priv fn sign(k: infuse.rsa.Key, claims: std.json.Value) -> str fails { infuse.Fail } {
+    k.jwt(claims.encode()) catch { e => fail bad(e) }
+}
+
+/// The same name always gets the same UUID-shaped id.
+priv fn stable_id(s: str) -> str {
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s)))
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+}
+
+/// The claims of a token this workspace signed and that has not expired.
+priv fn verified(token: str) -> Option<std.json.Value> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { infuse.Fail } {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) ?? return .None
+    let text = std.text.from_utf8_lossy(raw)
+    let claims = std.json.Value.parse(text) ?? return .None
+    // PKCS#1 v1.5 is deterministic, so signing again gives the same token.
+    if sign_input(key()?, "${parts[0]}.${parts[1]}")? != parts[2] { return .None }
+    let exp = infuse.at(claims, "exp").as_i64() ?? 0
+    if exp <= std.time.wall_ns() / 1000000000 { return .None }
+    .Some(claims)
+}
+
+priv fn sign_input(k: infuse.rsa.Key, input: str) -> str fails { infuse.Fail } {
+    k.sign(input) catch { e => fail bad(e) }
+}
+
+priv fn refuse(status: u16, code: str, detail: str) -> infuse.mocks.Answer {
+    let o = std.json.object()
+    o.push("error", infuse.jstr(code))
+    o.push("error_description", infuse.jstr(detail))
+    infuse.mocks.Answer { status, headers: .Null, body: o.finish() }
+}
+
+priv fn ok(body: std.json.Value) -> infuse.mocks.Answer { infuse.mocks.Answer { status: 200, headers: .Null, body: body.clone() } }
+
+/// Answers `/realms/{realm}/...`, or `.None` when the realm is not configured.
+/// `base` is the scheme and host the caller used, so the issuer matches how the API reaches us.
+pub fn handle(c: infuse.mocks.Call, form: std.json.Value, base: str) -> Option<infuse.mocks.Answer>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { infuse.Fail } {
+    if !c.path.starts_with("/realms/") { return .None }
+    let rest = c.path[8..].clone()
+    let cut = rest.find("/") ?? rest.len()
+    let name = rest[0..cut].clone()
+    let .Some(realm) = infuse.store.find("realm", name)? else { return .None }
+    let issuer = infuse.text_at(realm, "issuer", "$base/realms/$name")
+    let oidc = "$issuer/protocol/openid-connect"
+    let get = c.method == "GET"
+    let post = c.method == "POST"
+    match rest[cut..].clone() {
+        "" if get => {
+            let o = std.json.object()
+            o.push("realm", infuse.jstr(name))
+            o.push("token-service", infuse.jstr(oidc))
+            .Some(ok(o.finish()))
+        }
+        "/.well-known/openid-configuration" if get => .Some(ok(discovery(issuer, oidc)?))
+        "/protocol/openid-connect/certs" if get => .Some(ok(jwks()?))
+        "/protocol/openid-connect/token" if post => .Some(token(issuer, realm, c, form)?)
+        "/protocol/openid-connect/userinfo" => {
+            let auth = infuse.text_at(c.headers, "authorization", "")
+            if !auth.starts_with("Bearer ") { return .Some(refuse(401, "invalid_token", "Token verification failed")) }
+            if verified(auth[7..].trim())? is .Some(claims) {
+                let o = std.json.object()
+                for f in ["sub", "preferred_username", "email", "email_verified", "name", "given_name", "family_name"] {
+                    let v = infuse.at(claims, f)
+                    if !v.is_null() { o.push(f.clone(), v) }
+                }
+                return .Some(ok(o.finish()))
+            }
+            .Some(refuse(401, "invalid_token", "Token verification failed"))
+        }
+        "/protocol/openid-connect/token/introspect" if post => {
+            if client_error(realm, c, form) is .Some(no) { return .Some(no.clone()) }
+            if verified(infuse.text_at(form, "token", ""))? is .Some(claims) {
+                return .Some(ok(infuse.with(claims, "active", infuse.jbool(true))))
+            }
+            let o = std.json.object()
+            o.push("active", infuse.jbool(false))
+            .Some(ok(o.finish()))
+        }
+        "/protocol/openid-connect/logout" => .Some(infuse.mocks.Answer { status: 204, headers: .Null, body: .Null })
+        "/protocol/openid-connect/auth" => .Some(refuse(501, "not_supported", "Infuse has no login page. Use the token endpoint or the issue_token tool."))
+        _ => .Some(refuse(404, "not_found", "Infuse does not mock ${c.method} ${c.path}"))
+    }
+}
+
+priv fn discovery(issuer: str, oidc: str) -> std.json.Value fails { infuse.Fail } {
+    let o = infuse.parse_json(r#"{"response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"],"grant_types_supported":["password","client_credentials","refresh_token"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"],"scopes_supported":["openid","email","profile"]}"#)?
+    o = infuse.with(o, "issuer", infuse.jstr(issuer))
+    o = infuse.with(o, "authorization_endpoint", infuse.jstr("$oidc/auth"))
+    o = infuse.with(o, "token_endpoint", infuse.jstr("$oidc/token"))
+    o = infuse.with(o, "introspection_endpoint", infuse.jstr("$oidc/token/introspect"))
+    o = infuse.with(o, "userinfo_endpoint", infuse.jstr("$oidc/userinfo"))
+    o = infuse.with(o, "end_session_endpoint", infuse.jstr("$oidc/logout"))
+    infuse.with(o, "jwks_uri", infuse.jstr("$oidc/certs"))
+}
+
+priv fn jwks() -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { infuse.Fail } {
+    let k = key()?
+    let n = k.jwk_n() catch { e => fail bad(e) }
+    infuse.parse_json("{\"keys\":[{\"kid\":\"${k.kid()}\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"n\":\"$n\",\"e\":\"AQAB\"}]}")?
+}
+
+priv fn client_id_of(c: infuse.mocks.Call, form: std.json.Value) -> (str, str) {
+    let auth = infuse.text_at(c.headers, "authorization", "")
+    if auth.starts_with("Basic ") {
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(auth[6..].trim()), .Standard) ?? return ("", "")
+        let text = std.text.from_utf8_lossy(raw)
+        let cut = text.find(":") ?? return (text, "")
+        let id: str = text[0..cut].clone()
+        let secret: str = text[cut + 1..].clone()
+        return (id, secret)
+    }
+    (infuse.text_at(form, "client_id", ""), infuse.text_at(form, "client_secret", ""))
+}
+
+/// What is wrong with the caller's client credentials, if anything. A client without a secret is public.
+priv fn client_error(realm: std.json.Value, c: infuse.mocks.Call, form: std.json.Value) -> Option<infuse.mocks.Answer> {
+    let (id, secret) = client_id_of(c, form)
+    let .Some(client) = find_by(infuse.at(realm, "clients"), "id", id) else {
+        return .Some(refuse(401, "invalid_client", "Invalid client or Invalid client credentials"))
+    }
+    let want = infuse.text_at(client, "secret", "")
+    if !want.is_empty() && want != secret { return .Some(refuse(401, "unauthorized_client", "Invalid client or Invalid client credentials")) }
+    .None
+}
+
+priv fn token(issuer: str, realm: std.json.Value, c: infuse.mocks.Call, form: std.json.Value) -> infuse.mocks.Answer
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { infuse.Fail } {
+    if client_error(realm, c, form) is .Some(no) { return no.clone() }
+    let (client, _) = client_id_of(c, form)
+    let life = infuse.num_at(realm, "token_seconds", 300).to_i64()
+    let user = match infuse.text_at(form, "grant_type", "") {
+        "password" => {
+            let u = infuse.text_at(form, "username", "")
+            let found = find_by(infuse.at(realm, "users"), "username", u)
+            let right = found is .Some(x) && infuse.text_at(x, "password", "") == infuse.text_at(form, "password", "")
+            if u.is_empty() || !right { return refuse(401, "invalid_grant", "Invalid user credentials") }
+            u
+        }
+        "refresh_token" => {
+            if verified(infuse.text_at(form, "refresh_token", ""))? is .Some(claims) && infuse.text_at(claims, "typ", "") == "Refresh" {
+                infuse.text_at(claims, "preferred_username", "")
+            } else { return refuse(400, "invalid_grant", "Invalid refresh token") }
+        }
+        "client_credentials" => ""
+        _ => return refuse(400, "unsupported_grant_type", "Unsupported grant_type")
+    }
+    let all = issue(issuer, realm, client, user, life, .Null)?
+    let out = std.json.object()
+    for (k, v) in infuse.members(all) { if k != "claims" { out.push(k, v.clone()) } }
+    ok(out.finish())
+}

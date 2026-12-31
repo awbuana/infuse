@@ -1,0 +1,7 @@
+/infuse
+/.venv/
+__pycache__/
+.b2-link-*/
+.DS_Store
+/spikes/screenshot/shot
+/spikes/screenshot/out/

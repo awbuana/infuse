@@ -1,0 +1,287 @@
+/// Saved tests: a list of steps that share variables, with notes between them. Each step makes one
+/// JSON result, `expect` checks paths in it, and `save` turns paths into variables for later steps.
+namespace infuse.suite
+
+const KINDS: [str; 8] = ["note", "request", "sql", "token", "mock", "reset_mocks", "mock_calls", "set"]
+
+/// The longest a step may keep trying.
+const MOST_WAIT: u64 = 60000
+
+pub fn check(t: std.json.Value) fails { infuse.Fail } {
+    let steps = infuse.items(infuse.at(t, "steps"))
+    if steps.is_empty() { fail infuse.Fail { why: "'steps' must be a non-empty list" } }
+    for i in 0..steps.len() {
+        let kind = infuse.text_at(steps[i], "type", "")
+        let known = false
+        for k in KINDS { if k == kind { known = true } }
+        if !known { fail infuse.Fail { why: "step ${i + 1}: unknown type '$kind'. Use note, request, sql, token, mock, reset_mocks, mock_calls or set" } }
+        if kind == "note" && infuse.text_at(steps[i], "text", "").is_empty() { fail infuse.Fail { why: "step ${i + 1}: a note needs 'text'" } }
+        if infuse.num_at(steps[i], "wait_ms", 0) > MOST_WAIT { fail infuse.Fail { why: "step ${i + 1}: 'wait_ms' can be at most $MOST_WAIT" } }
+    }
+}
+
+/// Compares one value with what a step expects: a plain value, or one of
+/// `{"exists": bool}`, `{"contains": text}`, `{"gt": n}`, `{"lt": n}`, `{"not": value}`.
+pub fn meets(got: Option<std.json.Value>, want: std.json.Value) -> bool {
+    if want.is_object() && want.len() == 1 {
+        let (op, x) = infuse.members(want)[0].clone()
+        match op {
+            "exists" => return (got is .Some(v) && !v.is_null()) == (x.as_bool() ?? true)
+            "contains" => return got is .Some(v) && infuse.display(v).contains(infuse.display(x))
+            "gt" => return got is .Some(v) && v.is_number() && (v.as_f64() ?? 0.0) > (x.as_f64() ?? 0.0)
+            "lt" => return got is .Some(v) && v.is_number() && (v.as_f64() ?? 0.0) < (x.as_f64() ?? 0.0)
+            "not" => return !(got is .Some(v) && infuse.same(v, x))
+            _ => ()
+        }
+    }
+    got is .Some(v) && infuse.same(v, want)
+}
+
+priv fn step_result(setup: infuse.Setup, step: std.json.Value, mut vars: std.json.Value) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    match infuse.text_at(step, "type", "") {
+        "request" => {
+            let spec = step.clone()
+            let saved = infuse.text_at(step, "use", "")
+            if !saved.is_empty() {
+                spec = infuse.store.get("request", saved)?
+                for (k, v) in infuse.members(step) { spec = infuse.with(spec, k, v) }
+            }
+            infuse.client.send(setup, spec, vars)?
+        }
+        "set" => {
+            let made = infuse.fill_value(infuse.at(step, "values"), vars)?
+            for (k, v) in infuse.members(made) { vars = infuse.with(vars, k, v) }
+            made
+        }
+        kind => {
+            let args = infuse.fill_value(step, vars)?
+            let tool = match kind {
+                "sql" => "run_sql"
+                "token" => "issue_token"
+                "mock" => "set_mock"
+                "mock_calls" => "get_mock_calls"
+                _ => "reset_mocks"
+            }
+            infuse.tools.simple(setup, tool, args)?
+        }
+    }
+}
+
+/// Runs a step once: its status, checks and result.
+priv fn once(setup: infuse.Setup, step: std.json.Value, mut vars: std.json.Value) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let o = blank(step)
+    let made = try { step_result(setup, step, mut vars)? } catch {
+        infuse.Fail { why } => return infuse.with(infuse.with(o, "status", infuse.jstr("failed")), "error", infuse.jstr(why))
+    }
+    let checks: Vec<std.json.Value> = []
+    let good = true
+    let want = infuse.fill_value(infuse.at(step, "expect"), vars) catch {
+        infuse.Fail { why } => { good = false; o = infuse.with(o, "error", infuse.jstr(why)); .Null }
+    }
+    for (path, x) in infuse.members(want) {
+        let got = infuse.path_get(made, path)
+        let ok = meets(got, x)
+        if !ok { good = false }
+        let c = std.json.object()
+        c.push("path", infuse.jstr(path))
+        c.push("expected", x.clone())
+        c.push("actual", got ?? .Null)
+        c.push("ok", infuse.jbool(ok))
+        checks.push(c.finish())
+    }
+    for (k, path) in infuse.members(infuse.at(step, "save")) {
+        if infuse.path_get(made, infuse.display(path)) is .Some(v) { vars = infuse.with(vars, k, v) } else {
+            good = false
+            o = infuse.with(o, "error", infuse.jstr("cannot save '$k': nothing at ${infuse.display(path)}"))
+        }
+    }
+    o = infuse.with(o, "status", infuse.jstr(if good { "passed" } else { "failed" }))
+    infuse.with(infuse.with(o, "checks", infuse.list_of(checks)), "result", made)
+}
+
+/// Runs a step, again and again for up to `wait_ms` until it passes: for work a backend finishes later.
+priv fn play(setup: infuse.Setup, step: std.json.Value, mut vars: std.json.Value) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let until = std.sys.Clock.now() + std.num.min(infuse.num_at(step, "wait_ms", 0), MOST_WAIT) * 1000000
+    let tries: u64 = 1
+    loop {
+        let o = once(setup, step, mut vars)
+        if infuse.text_at(o, "status", "") == "passed" || std.sys.Clock.now() >= until { return if tries > 1 { infuse.with(o, "tries", infuse.jnum(tries)) } else { o } }
+        std.sys.Clock.sleep(std.time.millis(200))
+        tries += 1
+    }
+}
+
+/// What every step in a run says, whether it ran or not. `spec` is the step as it was written.
+priv fn blank(step: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let kind = infuse.text_at(step, "type", "")
+    o.push("type", infuse.jstr(kind))
+    o.push("name", infuse.jstr(infuse.text_at(step, "name", kind)))
+    o.push("spec", step.clone())
+    o.finish()
+}
+
+priv fn idle(step: std.json.Value, status: str) -> std.json.Value {
+    infuse.with(blank(step), "status", infuse.jstr(if infuse.text_at(step, "type", "") == "note" { "note" } else { status }))
+}
+
+/// Whether `old`, a step of a stored run, came from `step` as it is written now.
+priv fn unchanged(old: std.json.Value, step: std.json.Value, secrets: Vec<str>) -> bool { infuse.at(old, "spec") == infuse.mask(step, secrets, true) }
+
+/// Brings back the variables that step `n` needs when it runs alone, from the last run where that is
+/// possible. Setting values, issuing tokens and signing in are simply done again: a run keeps no secrets.
+priv fn carry(setup: infuse.Setup, steps: Vec<std.json.Value>, before: Vec<std.json.Value>, n: u64, secrets: Vec<str>, mut vars: std.json.Value)
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let need = steps[n].encode().replace("{{ ", "{{")
+    for i in 0..n {
+        let s = steps[i]
+        let kind = infuse.text_at(s, "type", "")
+        let saves = infuse.members(infuse.at(s, "save"))
+        if kind == "set" { let _ = step_result(setup, s, mut vars)?; continue }
+        for (k, path) in saves {
+            let old: Option<std.json.Value> = if i < before.len() && unchanged(before[i], s, secrets) { infuse.path_get(infuse.at(before[i], "result"), infuse.display(path)) } else { .None }
+            if old is .Some(v) {
+                if !infuse.display(v).contains(infuse.MASK) { vars = infuse.with(vars, k, v); continue }
+                if kind == "token" || kind == "request" {
+                    if infuse.path_get(step_result(setup, s, mut vars)?, infuse.display(path)) is .Some(again) { vars = infuse.with(vars, k, again) }
+                    continue
+                }
+            }
+            if need.contains("{{$k") { fail infuse.Fail { why: "step ${n + 1} needs '$k' from step ${i + 1}, which has no result to take it from. Run the whole test first" } }
+        }
+    }
+}
+
+/// Runs a test and stores the run. It stops at the first step that fails, except for steps marked
+/// `always`. With `only`, counted from 1, just that step runs and the others keep their last results.
+pub fn run(setup: infuse.Setup, name: str, t: std.json.Value, extra: std.json.Value, only: u64) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let start = std.sys.Clock.now()
+    let secrets = infuse.store.secret_values(setup)?
+    let vars = infuse.store.vars(setup)?
+    let steps = infuse.items(infuse.at(t, "steps"))
+    let results: Vec<std.json.Value> = []
+    let passed = true
+    let run = std.json.object().finish()
+    if only == 0 {
+        for (k, v) in infuse.members(extra) { vars = infuse.with(vars, k, v) }
+        for step in steps {
+            if infuse.text_at(step, "type", "") == "note" || (!passed && !infuse.bool_at(step, "always", false)) { results.push(idle(step, "skipped")); continue }
+            let o = play(setup, step, mut vars)
+            if infuse.text_at(o, "status", "") != "passed" { passed = false }
+            results.push(move o)
+        }
+    } else {
+        if only > steps.len() { fail infuse.Fail { why: "'$name' has only ${steps.len()} steps" } }
+        let n = only - 1
+        if infuse.text_at(steps[n], "type", "") == "note" { fail infuse.Fail { why: "step $only is a note, so there is nothing to run" } }
+        let base = infuse.store.last_run(name, false)? ?? .Null
+        let id = infuse.at(base, "id")
+        let before = infuse.items(infuse.at(base, "steps"))
+        for (k, v) in infuse.members(infuse.at(base, "variables")) { if !infuse.display(v).contains(infuse.MASK) { vars = infuse.with(vars, k, v) } }
+        for (k, v) in infuse.members(extra) { vars = infuse.with(vars, k, v) }
+        carry(setup, steps, before, n, secrets, mut vars)?
+        for i in 0..steps.len() {
+            if i == n {
+                let o = play(setup, steps[i], mut vars)
+                passed = infuse.text_at(o, "status", "") == "passed"
+                results.push(move o)
+            } else if i < before.len() && unchanged(before[i], steps[i], secrets) {
+                results.push(if infuse.at(before[i], "from").is_null() { infuse.with(before[i], "from", id) } else { before[i].clone() })
+            } else { results.push(idle(steps[i], "not run")) }
+        }
+        run = infuse.with(run, "only", infuse.jnum(only))
+    }
+    run = infuse.with(run, "test", infuse.jstr(name))
+    for k in ["project", "feature", "description"] { run = infuse.with(run, k, infuse.at(t, k)) }
+    run = infuse.with(run, "environment", infuse.jstr(infuse.store.active_env()?))
+    if infuse.members(extra).len() > 0 { run = infuse.with(run, "variables", extra) }
+    run = infuse.with(run, "passed", infuse.jbool(passed))
+    run = infuse.with(run, "duration_ms", infuse.jnum((std.sys.Clock.now() - start) / 1000000))
+    run = infuse.with(run, "steps", infuse.list_of(results))
+    let safe = infuse.mask(run, secrets, true)
+    let id = infuse.store.log("run", safe)?
+    infuse.with(safe, "id", std.json.Value.from_i64(id))
+}
+
+/// The tests of a feature, or of a whole project, by name.
+pub fn cases(project: str, feature: str) -> Vec<(str, std.json.Value)> needs { sql.Db } fails { infuse.Fail } {
+    let out: Vec<(str, std.json.Value)> = []
+    let known: Vec<str> = []
+    let names = ""
+    for (n, t) in infuse.store.all("test")? {
+        let (p, f) = (infuse.text_at(t, "project", ""), infuse.text_at(t, "feature", ""))
+        if !f.is_empty() && !known.contains(f) { if !names.is_empty() { names.push(", ") }; names.push(f); known.push(f.clone()) }
+        if (project.is_empty() || p == project) && (feature.is_empty() || f == feature) { out.push((n.clone(), t.clone())) }
+    }
+    if out.is_empty() { fail infuse.Fail { why: "no test belongs to ${if feature.is_empty() { "project '$project'" } else { "feature '$feature'" }} (known features: ${if names.is_empty() { "none" } else { names }})" } }
+    out.sort_by_key { p => p.0.clone() }
+    out
+}
+
+/// A value for a line of text.
+pub fn short(x: std.json.Value) -> str {
+    let t = if x.is_null() { "missing" } else { infuse.display(x) }
+    if t.len() <= 160 { t } else { "${t[0..std.text.floor_char_boundary(t, 157)]}..." }
+}
+
+/// What a check expects, in words, after "expected": `to be 201`, `to be less than 500`.
+pub fn wish(x: std.json.Value) -> str {
+    if x.is_object() && x.len() == 1 {
+        let (op, y) = infuse.members(x)[0].clone()
+        match op {
+            "exists" => return if y.as_bool() ?? true { "to be there" } else { "to be missing" }
+            "contains" => return "to contain ${short(y)}"
+            "gt" => return "to be more than ${short(y)}"
+            "lt" => return "to be less than ${short(y)}"
+            "not" => return "not to be ${short(y)}"
+            _ => ()
+        }
+    }
+    "to be ${short(x)}"
+}
+
+/// Why a run failed, in one line.
+pub fn reason(run: std.json.Value) -> str {
+    let steps = infuse.items(infuse.at(run, "steps"))
+    for i in 0..steps.len() {
+        let s = steps[i]
+        if infuse.text_at(s, "status", "") != "failed" { continue }
+        let why = infuse.text_at(s, "error", "")
+        for c in infuse.items(infuse.at(s, "checks")) {
+            if why.is_empty() && !infuse.bool_at(c, "ok", false) { why = "${infuse.text_at(c, "path", "")} is ${short(infuse.at(c, "actual"))}, expected ${wish(infuse.at(c, "expected"))}" }
+        }
+        if why.len() > 400 { why = "${why[0..std.text.floor_char_boundary(why, 400)]}..." }
+        return "step ${i + 1}, ${infuse.text_at(s, "name", "")}: $why"
+    }
+    ""
+}
+
+/// Runs every test of a feature, one after another, and says how each one went.
+pub fn run_all(setup: infuse.Setup, project: str, feature: str, extra: std.json.Value) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let out: Vec<std.json.Value> = []
+    let good: u64 = 0
+    for (n, t) in cases(project, feature)? {
+        let r = run(setup, n, t, extra, 0)?
+        let ok = infuse.bool_at(r, "passed", false)
+        if ok { good += 1 }
+        let o = std.json.object()
+        o.push("test", infuse.jstr(n))
+        o.push("passed", infuse.jbool(ok))
+        o.push("run_id", infuse.at(r, "id"))
+        o.push("duration_ms", infuse.at(r, "duration_ms"))
+        if !ok { o.push("why", infuse.jstr(reason(r))) }
+        out.push(o.finish())
+    }
+    let o = std.json.object()
+    if !project.is_empty() { o.push("project", infuse.jstr(project)) }
+    if !feature.is_empty() { o.push("feature", infuse.jstr(feature)) }
+    o.push("passed", infuse.jbool(good == out.len()))
+    o.push("summary", infuse.jstr("$good of ${out.len()} tests passed"))
+    o.push("tests", infuse.list_of(out))
+    o.finish()
+}

@@ -1,0 +1,528 @@
+/// A plain text box in a fixed-width font: many lines or one, editable or not, hidden or not.
+/// Blood's `ui` ships a one-line field and leaves multi-line input to its host, so this one takes
+/// `View.on_input` events itself.
+namespace infuse.app
+
+pub const LINE: f32 = 17.0
+pub const INSET: f32 = 10.0
+
+/// What a text is written in, for its colors.
+@derive(Copy, Eq, Show)
+enum Lang { Plain, Json, Http, Sql, Shell }
+
+struct Code {
+    doc: ui.doc.Document
+    sel: ui.doc.Selection = ui.doc.Selection {}
+    /// Where each line starts.
+    starts: Vec<u64> = [0]
+    top: u64 = 0
+    left: u64 = 0
+    /// Size in lines and columns, from the last event.
+    rows: u64 = 12
+    cols: u64 = 60
+    goal: Option<u64> = .None
+    marked: str = ""
+    rest: f32 = 0.0
+    focus: bool = false
+    drag: bool = false
+    read: bool = false
+    one: bool = false
+    hidden: bool = false
+    /// What it was said to be, and what it is drawn as: plain text that looks like JSON is JSON.
+    kind: Lang = .Plain
+    lang: Lang = .Plain
+    /// The first line of an HTTP body.
+    body: u64 = 0
+    /// Whether the first two lines are a table's head.
+    head: bool = false
+}
+
+/// What the window has to do for a text box after an event.
+@derive(Eq, Show)
+enum Wish { Nothing, Changed, Copy { text: str }, Cut { text: str }, Paste, Go }
+
+fn Code.new(text: str) -> Code {
+    let c = Code { doc: ui.doc.Document.new(text.replace("\r\n", "\n"), ui.doc.HistoryLimit {}) }
+    c.index()
+    c
+}
+
+/// Text in a known language, only to read.
+fn Code.lit(text: str, kind: Lang) -> Code { let c = Code.shown(text); c.kind = kind; c.index(); c }
+
+fn Code.sql(text: str) -> Code { let c = Code.new(text); c.kind = .Sql; c.index(); c }
+
+fn Code.shown(text: str) -> Code { let c = Code.new(text); c.read = true; c }
+
+/// One line whose text is drawn as dots and never copied.
+fn Code.secret() -> Code { let c = Code.new(""); c.one = true; c.hidden = true; c }
+
+fn Code.text(c: Code) -> str { c.doc.to_str() }
+
+fn Code.index(mut c: Code) {
+    let t = c.doc.text()
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    loop {
+        let i = t.find_from("\n", at) ?? { break }
+        at = i + 1
+        out.push(at)
+    }
+    c.starts = move out
+    let from: u64 = 0
+    while from < t.len() && t.byte(from) <= 32u8 { from += 1 }
+    let json = from < t.len() && (t.byte(from) == '{' || t.byte(from) == '[')
+    c.lang = if c.hidden { .Plain } else if c.kind != .Plain { c.kind } else if json { .Json } else { .Plain }
+    c.body = out_of(c.starts)
+}
+
+/// The line after the first empty one, or none.
+priv fn out_of(starts: Vec<u64>) -> u64 {
+    for i in 1..starts.len() { if starts[i] == starts[i - 1] + 1 { return i } }
+    starts.len()
+}
+
+/// The line holding byte `at`.
+fn Code.line_of(c: Code, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if c.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// One past the last byte of line `i`, its line break left out.
+fn Code.end_of(c: Code, i: u64) -> u64 { if i + 1 < c.starts.len() { c.starts[i + 1] - 1 } else { c.doc.len() } }
+
+fn after(t: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < t.len() && (t.byte(i) & 192u8) == 128u8 { i += 1 }
+    std.num.min(i, t.len())
+}
+
+fn before(t: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && (t.byte(i) & 192u8) == 128u8 { i -= 1 }
+    i
+}
+
+/// The byte `col` characters into line `i`, or its end.
+fn Code.byte_at(c: Code, i: u64, col: u64) -> u64 {
+    let t = c.doc.text()
+    let at = c.starts[i]
+    let end = c.end_of(i)
+    let n: u64 = 0
+    while n < col && at < end { at = after(t, at); n += 1 }
+    at
+}
+
+fn Code.col_of(c: Code, at: u64) -> u64 {
+    let t = c.doc.text()
+    let i = c.starts[c.line_of(at)]
+    let n: u64 = 0
+    while i < at { i = after(t, i); n += 1 }
+    n
+}
+
+priv fn word(b: u8) -> bool { b >= 128u8 || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn word_left(t: str, from: u64) -> u64 {
+    let i = from
+    while i > 0 && !word(t.byte(i - 1)) { i -= 1 }
+    while i > 0 && word(t.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn word_right(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && !word(t.byte(i)) { i += 1 }
+    while i < t.len() && word(t.byte(i)) { i += 1 }
+    i
+}
+
+/// Scrolls just enough to show the caret.
+fn Code.follow(mut c: Code) {
+    let line = c.line_of(c.sel.caret)
+    if line < c.top { c.top = line }
+    if line >= c.top + c.rows { c.top = line + 1 - c.rows }
+    let col = c.col_of(c.sel.caret)
+    if col < c.left { c.left = col }
+    if col >= c.left + c.cols { c.left = col + 1 - c.cols }
+}
+
+fn Code.move_to(mut c: Code, at: u64, keep: bool) {
+    c.sel = ui.doc.Selection { anchor: if keep { c.sel.anchor } else { at }, caret: at }
+    c.follow()
+}
+
+fn Code.insert(mut c: Code, text: str) -> Wish {
+    if c.read { return .Nothing }
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    if c.one { clean = clean.replace("\n", "") }
+    let sel = c.sel
+    if clean.is_empty() && sel.is_empty() { return .Nothing }
+    let from = sel.start()
+    let rev = c.doc.rev()
+    if c.doc.apply(rev, .Replace { selection: sel, text: clean.clone() }) is .None { return .Nothing }
+    c.index()
+    c.goal = .None
+    c.move_to(from + clean.len(), false)
+    .Changed
+}
+
+priv fn Code.erase(mut c: Code, to: u64) -> Wish {
+    if c.sel.is_empty() { c.sel = ui.doc.Selection { anchor: to, caret: c.sel.caret } }
+    c.insert("")
+}
+
+priv fn Code.history(mut c: Code, edit: ui.doc.Edit) -> Wish {
+    if c.read { return .Nothing }
+    let rev = c.doc.rev()
+    let .Some(d) = c.doc.apply(rev, edit) else { return .Nothing }
+    c.index()
+    c.move_to(d.at + d.inserted_len, false)
+    .Changed
+}
+
+fn Code.picked(c: Code) -> str {
+    if c.sel.is_empty() || c.hidden { return "" }
+    c.doc.text()[c.sel.start()..c.sel.end()].clone()
+}
+
+priv fn Code.vertical(mut c: Code, down: bool, by: u64, keep: bool) {
+    let line = c.line_of(c.sel.caret)
+    let col = c.goal ?? c.col_of(c.sel.caret)
+    let at = if down {
+        if line + by >= c.starts.len() { c.doc.len() } else { c.byte_at(line + by, col) }
+    } else {
+        if line < by { 0 } else { c.byte_at(line - by, col) }
+    }
+    c.move_to(at, keep)
+    c.goal = .Some(col)
+}
+
+priv fn Code.key(mut c: Code, key: ui.KeyIn, mods: ui.Mods) -> Wish {
+    let t = c.doc.text().clone()
+    let at = c.sel.caret
+    let keep = mods.shift
+    let line = c.line_of(at)
+    if !(key is .Up | .Down | .PageUp | .PageDown) { c.goal = .None }
+    match key {
+        .Left => {
+            let to = if mods.cmd { c.starts[line] } else if mods.opt { word_left(t, at) } else if !keep && !c.sel.is_empty() { c.sel.start() } else { before(t, at) }
+            c.move_to(to, keep)
+        }
+        .Right => {
+            let to = if mods.cmd { c.end_of(line) } else if mods.opt { word_right(t, at) } else if !keep && !c.sel.is_empty() { c.sel.end() } else { after(t, at) }
+            c.move_to(to, keep)
+        }
+        .Up => if mods.cmd { c.move_to(0, keep) } else { c.vertical(false, 1, keep) }
+        .Down => if mods.cmd { c.move_to(t.len(), keep) } else { c.vertical(true, 1, keep) }
+        .PageUp => c.vertical(false, c.rows, keep)
+        .PageDown => c.vertical(true, c.rows, keep)
+        .Home => c.move_to(c.starts[line], keep)
+        .End => c.move_to(c.end_of(line), keep)
+        .Backspace => return c.erase(if mods.cmd { c.starts[line] } else if mods.opt { word_left(t, at) } else { before(t, at) })
+        .Delete => return c.erase(if mods.opt { word_right(t, at) } else { after(t, at) })
+        .Enter => {
+            if mods.cmd || c.one { return .Go }
+            // Keep the indent of the line above.
+            let pad = "\n"
+            for i in c.starts[line]..at { if t.byte(i) == ' ' { pad.push(" ") } else { break } }
+            return c.insert(pad)
+        }
+        .Tab => return c.insert("  ")
+        .Char { ch } if mods.cmd => {
+            if ch == 'a' { c.sel = ui.doc.Selection { anchor: 0, caret: t.len() } }
+            if ch == 'z' { return c.history(if mods.shift { .Redo } else { .Undo }) }
+            if ch == 'v' && !c.read { return .Paste }
+            let s = c.picked()
+            if ch == 'c' && !s.is_empty() { return .Copy { text: s } }
+            if ch == 'x' && !s.is_empty() && !c.read { return .Cut { text: s } }
+        }
+        _ => ()
+    }
+    .Nothing
+}
+
+/// Lines or columns `wheel` points away from `at`, within `0..=last`.
+priv fn slide(at: u64, by: i64, last: u64) -> u64 {
+    std.num.clamp(at.to_i64() + by, 0, last.to_i64()).to_u64()
+}
+
+fn Code.last_top(c: Code) -> u64 { if c.starts.len() > c.rows { c.starts.len() - c.rows } else { 0 } }
+
+/// Whether this box has a use for `e`. Everything else goes on to buttons, shortcuts and scrolling.
+fn Code.wants(c: Code, e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button, .. } => button is .Left
+        .Move => c.drag
+        .Up { .. } => c.drag
+        .Cancel => c.drag
+        .Wheel { dx, dy, .. } => {
+            if std.f32.abs(dx) > std.f32.abs(dy) { return !c.one }
+            if dy > 0.0 { c.top < c.last_top() } else { c.top > 0 }
+        }
+        .Key { key, .. } => match key {
+            .Char { ch } => e.mods.cmd && !e.mods.ctrl && (ch == 'a' || ch == 'c' || ch == 'x' || ch == 'v' || ch == 'z')
+            .Tab => !c.read && !c.one && !e.mods.shift
+            .Enter => !c.read
+            .Backspace | .Delete => !c.read
+            .Left | .Right | .Home | .End | .PageUp | .PageDown | .Up | .Down => true
+            _ => false
+        }
+        .Text { .. } | .Composing { .. } => !c.read
+        .Focus | .Blur => true
+        _ => false
+    }
+}
+
+fn Code.input(mut c: Code, move e: ui.InputEvent, cw: f32) -> Wish {
+    c.rows = std.num.max(((e.rect.h - INSET * 2.0) / LINE).to_u64(), 1)
+    c.cols = std.num.max(((e.rect.w - INSET * 2.0) / cw).to_u64(), 1)
+    let row = c.top + (std.f32.max(e.y - INSET, 0.0) / LINE).to_u64()
+    let line = std.num.min(row, c.starts.len() - 1)
+    let col = c.left + (std.f32.max(e.x - INSET, 0.0) / cw + 0.5).to_u64()
+    match move e.kind {
+        .Down { clicks, .. } => {
+            c.drag = true
+            c.focus = true
+            c.goal = .None
+            let at = c.byte_at(line, col)
+            if clicks == 2 {
+                let t = c.doc.text().clone()
+                let a = at
+                while a > 0 && word(t.byte(a - 1)) { a -= 1 }
+                let b = at
+                while b < t.len() && word(t.byte(b)) { b += 1 }
+                c.sel = ui.doc.Selection { anchor: a, caret: b }
+            } else if clicks > 2 {
+                c.sel = ui.doc.Selection { anchor: c.starts[line], caret: c.end_of(line) }
+            } else { c.move_to(at, e.mods.shift) }
+            .Nothing
+        }
+        .Move => {
+            // Past the top edge the box scrolls up; past the bottom `row` already runs ahead.
+            let to = if e.y < 0.0 && line > 0 { line - 1 } else { line }
+            c.move_to(c.byte_at(to, col), true)
+            .Nothing
+        }
+        .Up { .. } | .Cancel => { c.drag = false; .Nothing }
+        .Wheel { dx, dy, precise } => {
+            if std.f32.abs(dx) > std.f32.abs(dy) {
+                let longest: u64 = 0
+                for i in c.top..std.num.min(c.top + c.rows, c.starts.len()) { longest = std.num.max(longest, c.end_of(i) - c.starts[i]) }
+                c.left = slide(c.left, (dx / cw).to_i64(), if longest > c.cols { longest - c.cols + 2 } else { 0 })
+            } else {
+                c.rest += if precise { dy / LINE } else { dy / LINE * 3.0 }
+                let n = c.rest.to_i64()
+                c.rest -= n.to_f32()
+                c.top = slide(c.top, n, c.last_top())
+            }
+            .Nothing
+        }
+        .Key { key, .. } => c.key(key, e.mods)
+        .Text { text } => { c.marked = ""; c.insert(text) }
+        .Composing { text, .. } => { c.marked = move text; .Nothing }
+        .Focus => { c.focus = true; .Nothing }
+        .Blur => { c.focus = false; c.drag = false; c.marked = ""; .Nothing }
+        _ => .Nothing
+    }
+}
+
+/// `s` in memory of its own, with tabs as wide as any other character.
+priv fn plain(s: str) -> str {
+    let out = ""
+    out.push(s)
+    if out.contains("\t") { std.text.from_utf8_lossy(std.bytes.of_str(out.replace("\t", " "))) } else { out }
+}
+
+priv fn dots(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push("•") }
+    s
+}
+
+struct Ink { from: u64, to: u64, color: u32 }
+
+/// Colors `from..to`, with each {{name}} inside it standing out.
+priv fn dye(mut out: Vec<Ink>, s: str, from: u64, to: u64, color: u32) {
+    let at = from
+    while at < to {
+        let open = s.find_from("{{", at) ?? to
+        let shut = if open < to { s.find_from("}}", open) ?? to } else { to }
+        if open >= to || shut + 2 > to { break }
+        if open > at { out.push(Ink { from: at, to: open, color }) }
+        out.push(Ink { from: open, to: shut + 2, color: VIOLET })
+        at = shut + 2
+    }
+    if at < to { out.push(Ink { from: at, to, color }) }
+}
+
+const SQL_WORDS: str = " select from where and or not in is null as on join left right inner outer full cross group by order having limit offset insert into values update set delete returning with create table drop alter add column index unique primary key references foreign default if exists distinct union all case when then else end between like ilike asc desc begin commit rollback truncate restart identity cascade true false cast using over partition explain analyze count sum min max avg coalesce now interval constraint check on conflict do nothing "
+
+/// The colors of one line of SQL: words of the language, text, numbers, parameters and comments.
+fn sql_inks(s: str) -> Vec<Ink> {
+    let out: Vec<Ink> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        let b = s.byte(i)
+        if b == '-' && i + 1 < s.len() && s.byte(i + 1) == '-' { out.push(Ink { from, to: s.len(), color: FAINT }); break }
+        if b == '{' && s[i..].starts_with("{{") { i = std.num.min((s.find_from("}}", i) ?? s.len()) + 2, s.len()); out.push(Ink { from, to: i, color: VIOLET }); continue }
+        if b == 39u8 {
+            i += 1
+            while i < s.len() && s.byte(i) != 39u8 { i += 1 }
+            i = std.num.min(i + 1, s.len())
+            dye(mut out, s, from, i, GREEN)
+        } else if b == '$' {
+            i += 1
+            while i < s.len() && word(s.byte(i)) { i += 1 }
+            out.push(Ink { from, to: i, color: VIOLET })
+        } else if word(b) {
+            while i < s.len() && word(s.byte(i)) { i += 1 }
+            let low = std.text.ascii_lower_str(s[from..i].clone())
+            out.push(Ink { from, to: i, color: if SQL_WORDS.contains(" $low ") { BLUE } else if b >= '0' && b <= '9' { AMBER } else { INK } })
+        } else {
+            i = after(s, i)
+            while i < s.len() && !word(s.byte(i)) && s.byte(i) != 39u8 && s.byte(i) != '-' && s.byte(i) != '$' && s.byte(i) != '{' { i = after(s, i) }
+            out.push(Ink { from, to: i, color: MUTED })
+        }
+    }
+    out
+}
+
+fn method_ink(m: str) -> u32 { match m { "GET" => GREEN, "POST" => BLUE, "PUT" => AMBER, "PATCH" => VIOLET, "DELETE" => RED, _ => MUTED } }
+
+/// The colors of a line before an HTTP body: the method and address, or a header.
+fn http_inks(s: str, first: bool) -> Vec<Ink> {
+    let out: Vec<Ink> = []
+    let cut = std.num.min(s.find(if first { " " } else { ":" }) ?? s.len(), s.len())
+    if cut > 0 { out.push(Ink { from: 0, to: cut, color: if first { method_ink(s[0..cut].clone()) } else { BLUE } }) }
+    if cut < s.len() { dye(mut out, s, cut, s.len(), if first { INK } else { MUTED }) }
+    out
+}
+
+/// The colors of a line for a shell: the command, options and quoted text.
+fn shell_inks(s: str) -> Vec<Ink> {
+    let out: Vec<Ink> = []
+    let i: u64 = 0
+    let first = true
+    while i < s.len() {
+        let from = i
+        let b = s.byte(i)
+        if b == ' ' { i += 1; continue }
+        if b == '#' { out.push(Ink { from, to: s.len(), color: FAINT }); break }
+        if b == 39u8 || b == '"' {
+            i += 1
+            while i < s.len() && s.byte(i) != b { i += 1 }
+            i = std.num.min(i + 1, s.len())
+            dye(mut out, s, from, i, GREEN)
+        } else {
+            while i < s.len() && s.byte(i) != ' ' { i += 1 }
+            dye(mut out, s, from, i, if b == '-' { AMBER } else if first { BLUE } else { INK })
+        }
+        first = false
+    }
+    out
+}
+
+/// The colors of line `i`, or none for plain text.
+fn Code.colors(c: Code, i: u64, s: str) -> Vec<Ink> {
+    match c.lang {
+        .Json => inks(s)
+        .Sql => sql_inks(s)
+        .Shell => shell_inks(s)
+        .Http => if i < c.body { http_inks(s, i == 0) } else if s.trim_start().starts_with("{") || s.trim_start().starts_with("[") || s.starts_with(" ") || s.starts_with("}") || s.starts_with("]") { inks(s) } else { [Ink { from: 0, to: s.len(), color: INK }] }
+        .Plain => []
+    }
+}
+
+/// The colors of one line of JSON: names, text, numbers and words. Variables stand out inside text.
+fn inks(s: str) -> Vec<Ink> {
+    let out: Vec<Ink> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        let b = s.byte(i)
+        if b == '"' {
+            i += 1
+            while i < s.len() && s.byte(i) != '"' { i += if s.byte(i) == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, s.len())
+            let next = i
+            while next < s.len() && s.byte(next) == ' ' { next += 1 }
+            let color = if next < s.len() && s.byte(next) == ':' { BLUE } else { GREEN }
+            dye(mut out, s, from, i, color)
+        } else if word(b) || b == '-' {
+            while i < s.len() && (word(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '+' || s.byte(i) == '.') { i += 1 }
+            out.push(Ink { from, to: i, color: if b == '-' || (b >= '0' && b <= '9') { AMBER } else { VIOLET } })
+        } else {
+            while i < s.len() && !word(s.byte(i)) && s.byte(i) != '"' && s.byte(i) != '-' { i += 1 }
+            out.push(Ink { from, to: i, color: MUTED })
+        }
+    }
+    out
+}
+
+/// Draws the box. `hint` shows while it is empty; `send` turns an event into a message.
+fn code<M>(mut v: ui.View<M>, key: str, label: str, hint: str, c: Code, cw: f32, h: ui.Sizing, send: |move ui.InputEvent| -> M) {
+    let edge = rgb(if c.focus && !c.read { ACCENT } else { LINED })
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(edge), radius: 10.0
+        clip_children: true, pad: if c.one { ui.Insets.xy(INSET, (CTL - LINE) * 0.5) } else { ui.Insets.all(INSET) }
+    })
+    let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+    let ink = v.style(ui.Style { font: mono, color: .Some(ink()), pad: ui.Insets.zero() })
+    // Under colored text, which is painted, the plain text stays for screen readers.
+    let unseen = v.style(ui.Style { font: mono, color: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let faint = v.style(ui.Style { font: mono, color: .Some(rgb(FAINT)), pad: ui.Insets.zero() })
+    let size = v.vp()
+    let many = std.num.min((size.h / LINE).to_u64() + 1, c.starts.len() - c.top)
+    let wide = (size.w / cw).to_u64() + 1
+    let text = c.doc.text()
+    let caret = c.line_of(c.sel.caret)
+    v.col(key, ui.Box { h, style: st }) { mut v =>
+        v.describe_label(label)
+        for i in c.top..c.top + many {
+            let a = c.byte_at(i, c.left)
+            let end = c.end_of(i)
+            v.row_ix(i, ui.Box { h: .Fixed(LINE) }) { mut v =>
+                if !c.sel.is_empty() && (c.focus || c.read) && c.sel.start() <= end && c.sel.end() >= a && c.sel.end() > c.starts[i] {
+                    let from = c.col_of(std.num.max(c.sel.start(), a)) - c.left
+                    let to = c.col_of(std.num.min(c.sel.end(), end)) - c.left
+                    let extra: f32 = if c.sel.end() > end { 0.6 } else { 0.0 }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: from.to_f32() * cw, y: 0.0, w: ((to - from).to_f32() + extra) * cw, h: LINE }, fill: ui.Color.from_rgb(0x3b5a86, 0.75) })
+                }
+                let here = i == caret && c.sel.caret >= a
+                let x = if here { c.col_of(c.sel.caret) - c.left } else { 0 }
+                if here && c.focus && !c.read {
+                    let gap = std.text.char_count(c.marked)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: (x + gap).to_f32() * cw - 0.75, y: 1.0, w: 1.5, h: LINE - 2.0 }, fill: rgb(BLUE) })
+                    if gap > 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x.to_f32() * cw, y: LINE - 2.0, w: gap.to_f32() * cw, h: 1.0 }, fill: muted() }) }
+                }
+                let inked = c.lang != .Plain && !(here && !c.marked.is_empty()) && end - c.starts[i] <= 4000
+                if inked {
+                    for k in c.colors(i, text[c.starts[i]..end].clone()) {
+                        let from = std.num.max(c.starts[i] + k.from, a)
+                        let to = std.num.min(c.starts[i] + k.to, end)
+                        if from >= to { continue }
+                        let x = c.col_of(from) - c.left
+                        if x > wide { break }
+                        let bit = plain(text[from..to])
+                        let _ = v.paint_text(bit, ui.PaintText { at: ui.Rect { x: x.to_f32() * cw, y: 0.0, w: (std.text.char_count(bit) + 1).to_f32() * cw, h: LINE }, color: rgb(k.color), font: mono })
+                    }
+                }
+                if c.doc.len() == 0 && c.marked.is_empty() { v.text_box("t", hint, .Fill, .Fixed(LINE), faint) } else {
+                    let b = std.num.min(c.byte_at(i, c.left + wide), end)
+                    let line: str = if c.hidden { dots(c.col_of(b) - c.left) } else { plain(text[a..b]) }
+                    if here && !c.marked.is_empty() { line = "${text[a..c.sel.caret]}${c.marked}${text[c.sel.caret..b]}" }
+                    v.text_box("t", line, .Fill, .Fixed(LINE), if inked { unseen } else if c.head && i < 2 { faint } else { ink })
+                }
+            }
+        }
+    }
+    v.on_input() { move e => if c.wants(e) { .Send(send(move e)) } else { .Pass } }
+}

@@ -1,0 +1,166 @@
+/// What the window can do beyond the agent's tools: passwords, deleting, and one picture of the
+/// whole workspace to draw from.
+namespace infuse.desk
+
+const LIST: i64 = 200
+
+@derive(sql.Row)
+priv struct Line { id: i64, kind: str, at: str, a: Option<str>, b: Option<str>, c: Option<str>, d: Option<str>, e: Option<str> }
+
+priv fn oops(e: sql.Error) -> infuse.Fail { infuse.Fail { why: "workspace storage: $e" } }
+
+priv fn text(v: Option<str>) -> std.json.Value { if v is .Some(s) { infuse.jstr(s) } else { .Null } }
+
+/// The newest events of `kinds` as short lines. Bodies can be megabytes, so they stay in the database.
+priv fn lines(first: str, second: str) -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    let rows = sql.query_as<Line>("""
+        SELECT id, kind, at,
+               substr(CASE kind WHEN 'run' THEN json_extract(body, '$$.test') WHEN 'sql' THEN json_extract(body, '$$.sql') ELSE json_extract(body, '$$.method') END, 1, 400) AS a,
+               substr(CASE kind WHEN 'sql' THEN json_extract(body, '$$.connection') WHEN 'call' THEN json_extract(body, '$$.path') WHEN 'run' THEN json_extract(body, '$$.only') ELSE json_extract(body, '$$.url') END, 1, 400) AS b,
+               CAST(CASE kind WHEN 'run' THEN json_extract(body, '$$.passed') WHEN 'request' THEN json_extract(body, '$$.response.status') WHEN 'sql' THEN json_extract(body, '$$.rows_affected') ELSE json_extract(body, '$$.status') END AS TEXT) AS c,
+               CAST(CASE kind WHEN 'request' THEN json_extract(body, '$$.response.duration_ms') WHEN 'call' THEN json_extract(body, '$$.mock') ELSE json_extract(body, '$$.duration_ms') END AS TEXT) AS d,
+               substr(json_extract(body, '$$.error'), 1, 400) AS e
+        FROM event WHERE kind = ? OR kind = ? ORDER BY id DESC LIMIT ?
+        """, [sql.text(first), sql.text(second), sql.int(LIST)]) catch { e => fail oops(e) }
+    let out: Vec<std.json.Value> = []
+    for r in rows {
+        let o = std.json.object()
+        o.push("id", std.json.Value.from_i64(r.id))
+        o.push("kind", infuse.jstr(r.kind))
+        o.push("at", infuse.jstr(r.at))
+        o.push("a", text(r.a)); o.push("b", text(r.b)); o.push("c", text(r.c)); o.push("d", text(r.d)); o.push("error", text(r.e))
+        out.push(o.finish())
+    }
+    infuse.list_of(out)
+}
+
+/// Everything the window lists: items with their bodies, events as short lines. Secrets stay out:
+/// the Keychain can wait on a question from macOS, and that must not hold up everything else.
+pub fn picture() -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    let o = std.json.object()
+    for kind in ["request", "sql", "mock", "connection", "environment", "test", "doc"] {
+        let xs: Vec<std.json.Value> = []
+        // By name, so rows stay where they are when the agent saves something.
+        let all = infuse.store.all(kind)?
+        all.sort_by_key { p => p.0.clone() }
+        for (n, v) in all {
+            let x = std.json.object()
+            x.push("name", infuse.jstr(n))
+            x.push("body", v.clone())
+            xs.push(x.finish())
+        }
+        o.push(kind.clone(), infuse.list_of(xs))
+    }
+    o.push("active", infuse.jstr(infuse.store.active_env()?))
+    o.push("runs", lines("run", "run")?)
+    o.push("calls", lines("call", "call")?)
+    o.push("history", lines("request", "sql")?)
+    o.finish()
+}
+
+/// The part of a saved item a person edits: a tool puts the name in the body too.
+priv fn saved(kind: str) -> str { "saved $kind" }
+
+priv fn fresh(a: std.json.Value, kind: str, name: str) needs { sql.Db } fails { infuse.Fail } {
+    if infuse.bool_at(a, "new", false) && infuse.store.find(kind, name)? is .Some(_) {
+        fail infuse.Fail { why: "there is already a $kind named '$name'" }
+    }
+}
+
+/// Runs one of the window's own actions, or an agent tool of that name.
+pub fn call(setup: infuse.Setup, name: str, a: std.json.Value) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, infuse.shots.Camera, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    match name {
+        // {name, new, body}
+        "desk.request" => {
+            let n = infuse.need_text(a, "name")?
+            fresh(a, "request", n)?
+            infuse.tools.simple(setup, "save_request", infuse.with(infuse.at(a, "body"), "name", infuse.jstr(n)))?
+        }
+        "desk.mock" => {
+            let n = infuse.need_text(a, "name")?
+            fresh(a, "mock", n)?
+            infuse.tools.simple(setup, "set_mock", infuse.with(infuse.at(a, "body"), "name", infuse.jstr(n)))?
+        }
+        // {name, new, body: {host, port, user, database, tls}, password?}. No password keeps the old one.
+        "desk.connection" => {
+            let n = infuse.need_text(a, "name")?
+            fresh(a, "connection", n)?
+            let b = infuse.at(a, "body")
+            for k in ["host", "user", "database"] { let _ = infuse.need_text(b, k)? }
+            let port = infuse.num_at(b, "port", 0)
+            if port == 0 || port > 65535 { fail infuse.Fail { why: "'port' must be from 1 to 65535" } }
+            infuse.store.put("connection", n, b)?
+            let word = infuse.text_at(a, "password", "")
+            if !word.is_empty() { infuse.store.set_secret(setup, "conn:$n", word)? }
+            infuse.with(.Null, "ok", infuse.jstr(saved("connection")))
+        }
+        // {name, new, body: every plain variable, secret?, value?, forget?, activate?}
+        "desk.environment" => {
+            let n = infuse.need_text(a, "name")?
+            // Secret ids are env:NAME:VARIABLE.
+            if n.contains(":") { fail infuse.Fail { why: "an environment name cannot hold ':'" } }
+            fresh(a, "environment", n)?
+            infuse.store.put("environment", n, infuse.at(a, "body"))?
+            let hidden = infuse.text_at(a, "secret", "")
+            if !hidden.is_empty() { infuse.store.set_secret(setup, "env:$n:$hidden", infuse.need_text(a, "value")?)? }
+            let gone = infuse.text_at(a, "forget", "")
+            if !gone.is_empty() {
+                let id = "env:$n:$gone"
+                infuse.store.drop_secrets(setup) { k => k == id }?
+            }
+            if infuse.bool_at(a, "activate", false) { infuse.store.put("setting", "environment", infuse.with(.Null, "name", infuse.jstr(n)))? }
+            infuse.store.touch()?
+            infuse.with(.Null, "ok", infuse.jstr(saved("environment")))
+        }
+        // {name, body: {sql, params?}}: the statement kept in a connection's SQL editor.
+        "desk.sql" => {
+            infuse.store.put("sql", infuse.need_text(a, "name")?, infuse.at(a, "body"))?
+            infuse.with(.Null, "ok", infuse.jstr(saved("SQL")))
+        }
+        // {connection, sql, params?}
+        "desk.run" => {
+            let n = infuse.need_text(a, "connection")?
+            infuse.store.put("sql", n, infuse.with(infuse.with(.Null, "sql", infuse.at(a, "sql")), "params", infuse.at(a, "params")))?
+            infuse.tools.simple(setup, "run_sql", a)?
+        }
+        // {name, project, feature}
+        "desk.place" => {
+            let n = infuse.need_text(a, "name")?
+            let t = infuse.store.get("test", n)?
+            for k in ["project", "feature"] { t = infuse.with(t, k, infuse.jstr(infuse.text_at(a, k, "").trim().clone())) }
+            infuse.store.put("test", n, t)?
+            infuse.with(.Null, "ok", infuse.jstr(saved("test")))
+        }
+        // {name}: a page in the docs folder. The second one runs its tests again and rewrites it.
+        "desk.doc" => infuse.docs.read(infuse.need_text(a, "name")?)?
+        "desk.refresh" => infuse.docs.refresh(setup, infuse.need_text(a, "name")?)?
+        // {kind, name}
+        "desk.remove" => {
+            let kind = infuse.need_text(a, "kind")?
+            let n = infuse.need_text(a, "name")?
+            if kind != "request" && kind != "mock" && kind != "connection" && kind != "environment" && kind != "test" && kind != "doc" { fail infuse.Fail { why: "cannot delete a $kind here" } }
+            // Secrets first: if the Keychain refuses, the item is still there to try again.
+            if kind == "connection" {
+                let id = "conn:$n"
+                infuse.store.drop_secrets(setup) { k => k == id }?
+            }
+            if kind == "environment" {
+                let prefix = "env:$n:"
+                infuse.store.drop_secrets(setup) { k => k.starts_with(prefix) }?
+            }
+            if kind == "connection" { let _ = infuse.store.drop("sql", n)? }
+            let _ = infuse.store.drop(kind, n)?
+            infuse.with(.Null, "ok", infuse.jstr("deleted"))
+        }
+        // The names of the secret variables, as environment/NAME.
+        "desk.secrets" => {
+            let out: Vec<std.json.Value> = []
+            for n in infuse.store.secret_names(setup)? { out.push(infuse.jstr(n)) }
+            infuse.list_of(out)
+        }
+        // {kind, id}
+        "desk.event" => infuse.store.event(infuse.need_text(a, "kind")?, infuse.num_at(a, "id", 0))?
+        _ => infuse.tools.call(setup, name, a)?
+    }
+}

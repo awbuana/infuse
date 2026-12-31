@@ -1,0 +1,141 @@
+/// RS256 signing for the Keycloak mock. TEST USE ONLY: not constant time, never sign anything real.
+namespace infuse.rsa
+
+const E: u64 = 65537
+const PRIME_BITS: u64 = 1024
+const SMALL: [u64; 45] = [
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101,
+    103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199,
+]
+
+/// A key as lowercase hex, which is also how it is stored.
+@derive(std.Json, Eq)
+pub struct Key {
+    pub n: str
+    pub d: str
+}
+
+pub struct Failed { pub why: str }
+
+priv fn big(hex: str) -> std.bigint.BigInt fails { Failed } {
+    std.bigint.BigInt.parse_radix(hex, 16) ?? fail Failed { why: "bad hex number" }
+}
+
+priv fn rem(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { Failed } {
+    std.bigint.BigInt.rem(a, m) ?? fail Failed { why: "division by zero" }
+}
+
+priv fn quot(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { Failed } {
+    std.bigint.BigInt.div(a, m) ?? fail Failed { why: "division by zero" }
+}
+
+/// `base^exp mod m`, four exponent bits at a time.
+pub fn mod_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { Failed } {
+    let table: Vec<std.bigint.BigInt> = [std.bigint.BigInt.one()]
+    let b = rem(base, m)?
+    for i in 1..16u64 {
+        let next = rem(std.bigint.BigInt.mul(table[i - 1], b), m)?
+        table.push(move next)
+    }
+    let acc = std.bigint.BigInt.one()
+    let digits = std.bigint.BigInt.to_str_radix(exp, 16)
+    for i in 0..digits.len() {
+        for _ in 0..4u64 { acc = rem(std.bigint.BigInt.mul(acc, acc), m)? }
+        let nib = std.enc.hex_nibble(digits.byte(i)) ?? fail Failed { why: "bad exponent" }
+        if nib != 0 { acc = rem(std.bigint.BigInt.mul(acc, table[nib.to_u64()]), m)? }
+    }
+    acc
+}
+
+priv fn probably_prime(n: std.bigint.BigInt) -> bool fails { Failed } {
+    for p in SMALL {
+        if std.bigint.BigInt.is_zero(rem(n, std.bigint.BigInt.from_u64(p))?) { return false }
+    }
+    let one = std.bigint.BigInt.one()
+    let minus = std.bigint.BigInt.sub(n, one)
+    let s = std.bigint.BigInt.trailing_zeros(minus) ?? 0
+    let q = std.bigint.BigInt.shr(minus, s)
+    for round in 0..12u64 {
+        let a = std.bigint.BigInt.from_u64(if round == 0 { 2 } else { SMALL[round - 1] })
+        let x = mod_pow(a, q, n)?
+        if x == one || x == minus { continue }
+        let witness = true
+        for _ in 1..s {
+            x = rem(std.bigint.BigInt.mul(x, x), n)?
+            if x == minus { witness = false; break }
+        }
+        if witness { return false }
+    }
+    true
+}
+
+priv fn random_prime() -> std.bigint.BigInt needs { std.sys.Random } fails { Failed } {
+    loop {
+        let raw = std.sys.Random.bytes(PRIME_BITS / 8) ?? fail Failed { why: "no system randomness" }
+        raw[0] = raw[0] | 0xc0
+        raw[127] = raw[127] | 1
+        let p = big(std.enc.hex_str(raw))?
+        if low(p)? != 1 && probably_prime(p)? { return p }
+    }
+}
+
+priv fn low(x: std.bigint.BigInt) -> u64 fails { Failed } {
+    std.bigint.BigInt.to_u64_checked(rem(x, std.bigint.BigInt.from_u64(E))?) ?? fail Failed { why: "remainder too large" }
+}
+
+/// Makes a fresh 2048-bit key.
+pub fn generate() -> Key needs { std.sys.Random } fails { Failed } {
+    let p = random_prime()?
+    let q = random_prime()?
+    while p == q { q = random_prime()? }
+    let one = std.bigint.BigInt.one()
+    let phi = std.bigint.BigInt.mul(std.bigint.BigInt.sub(p, one), std.bigint.BigInt.sub(q, one))
+    // d = (1 + k*phi) / e, where k = -(phi^-1) mod e. E is prime, so the inverse is phi^(e-2).
+    let r = low(phi)?
+    let inv: u64 = 1
+    for _ in 0..(E - 2) { inv = inv * r % E }
+    let k = std.bigint.BigInt.from_u64(E - inv)
+    let d = quot(std.bigint.BigInt.add(one, std.bigint.BigInt.mul(k, phi)), std.bigint.BigInt.from_u64(E))?
+    Key { n: std.bigint.BigInt.to_str_radix(std.bigint.BigInt.mul(p, q), 16), d: std.bigint.BigInt.to_str_radix(d, 16) }
+}
+
+priv fn even(move hex: str) -> str { if hex.len() % 2 == 1 { "0$hex" } else { hex } }
+
+pub fn b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// The modulus as a JWK `n` value.
+pub fn Key.jwk_n(k: Key) -> str fails { Failed } {
+    let raw = std.enc.hex_decode_vec(even(k.n.clone())) ?? fail Failed { why: "bad modulus" }
+    b64url(raw)
+}
+
+/// A stable key id: the first 16 hex digits of SHA-256 over the modulus.
+pub fn Key.kid(k: Key) -> str {
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(k.n)))
+    h[0..16].clone()
+}
+
+/// PKCS#1 v1.5 signature over SHA-256, base64url encoded.
+pub fn Key.sign(k: Key, msg: str) -> str fails { Failed } {
+    let size = even(k.n.clone()).len() / 2
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(msg)))
+    let info = "3031300d060960864801650304020105000420"
+    let em = "0001"
+    for _ in 0..(size - 54) { em.push("ff") }
+    em.push("00")
+    em.push(info)
+    em.push(digest)
+    let sig = std.bigint.BigInt.to_str_radix(mod_pow(big(em)?, big(k.d)?, big(k.n)?)?, 16)
+    let padded = ""
+    for _ in 0..(size * 2 - sig.len()) { padded.push("0") }
+    padded.push(sig)
+    b64url(std.enc.hex_decode_vec(padded) ?? fail Failed { why: "bad signature" })
+}
+
+/// A signed JWT whose payload is `claims`, already encoded as JSON.
+pub fn Key.jwt(k: Key, claims: str) -> str fails { Failed } {
+    let head = b64url(std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"${k.kid()}\"}"))
+    let input = "$head.${b64url(std.bytes.of_str(claims))}"
+    let sig = k.sign(input)?
+    "$input.$sig"
+}

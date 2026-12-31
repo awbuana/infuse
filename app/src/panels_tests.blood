@@ -1,0 +1,30 @@
+namespace infuse.app
+
+test "a picture breaks long lines and says when text was cut" {
+    let long = ""
+    for _ in 0..WIDEST + 5 { long.push("é") }
+    let (a, cut) = fit(long, 10)
+    assert a.contains("\n") && !cut
+    let (b, more) = fit("1\n2\n3", 2)
+    assert b == "1\n2\n..." && more
+    assert fit("", 5).0 == ""
+}
+
+test "the window's outline leaves unsaved text and its answer out" {
+    let s = State.new("m")
+    s.answer(0, true, r#"{"request":[{"name":"a","body":{"method":"GET","url":"saved"}}]}"#)
+    s.update(Msg.Open { name: "a" })
+    for f in mut s.form { f.fields[1] = field("typed-secret"); f.touched = true; f.out = infuse.with(.Null, "body", infuse.jstr("answer")) }
+    let seen = s.outline().encode()
+    assert !seen.contains("typed-secret") && !seen.contains("answer")
+    let copy = State.of_scene(infuse.with(s.outline(), "data", s.data), 0)
+    assert copy.form[0].fields[1].value == "saved"
+}
+
+test "each panel is as tall as what it holds" {
+    let scene = std.json.Value.parse(r#"{"panel":"response","body":{"method":"GET","url":"u"},"out":{"status":200,"body":{"a":1}}}"#) ?? .Null
+    let small = State.of_scene(scene, 0)
+    let big = State.of_scene(infuse.with(scene, "out", std.json.Value.parse(r#"{"status":200,"body":{"a":1,"b":2,"c":3}}"#) ?? .Null), 0)
+    assert big.h == small.h + 2.0 * LINE
+    assert small.form[0].view.text() == "{\n  \"a\": 1\n}"
+}

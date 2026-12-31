@@ -1,0 +1,244 @@
+/// Shared pieces: the one error type, JSON helpers, `{{variables}}` and secret masking.
+namespace infuse
+
+/// Anything that goes wrong, in words a person or an agent can act on.
+@derive(Show)
+pub struct Fail { pub why: str }
+
+/// Where this engine keeps its data and which ports it answers on.
+pub struct Setup {
+    pub home: str
+    pub port: u16
+    pub mock_port: u16
+}
+
+pub fn Setup.mock_url(s: Setup) -> str { "http://localhost:${s.mock_port}" }
+
+pub fn jstr(s: str) -> std.json.Value { .Str(s.clone()) }
+pub fn jnum(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn jbool(b: bool) -> std.json.Value { .Bool(b) }
+
+pub fn parse_json(s: str) -> std.json.Value fails { Fail } {
+    std.json.Value.parse(s) catch { e => fail Fail { why: "invalid JSON: ${e.format()}" } }
+}
+
+/// The text at `key`, or `other` when it is missing or not text.
+pub fn text_at(v: std.json.Value, key: str, other: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? other.clone() }
+    other.clone()
+}
+
+pub fn need_text(v: std.json.Value, key: str) -> str fails { Fail } {
+    let s = text_at(v, key, "")
+    if s.is_empty() { fail Fail { why: "'$key' is required and must be text" } }
+    s
+}
+
+pub fn num_at(v: std.json.Value, key: str, other: u64) -> u64 {
+    if v.get_view(key) is .Some(x) { return x.as_u64() ?? other }
+    other
+}
+
+pub fn bool_at(v: std.json.Value, key: str, other: bool) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_bool() ?? other }
+    other
+}
+
+/// The value at `key`, or JSON null.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+/// An object's members in order. Anything else has none.
+pub fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List(xs) {
+        for i in 0..xs.len() { out.push(xs[i].clone()) }
+    }
+    out
+}
+
+pub fn list_of(xs: Vec<std.json.Value>) -> std.json.Value {
+    let s = "["
+    for i in 0..xs.len() {
+        if i > 0 { s.push(",") }
+        s.push(xs[i].encode())
+    }
+    s.push("]")
+    std.json.Value.parse(s) ?? .Null
+}
+
+/// `v` with `key` set, replacing an earlier value.
+pub fn with(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let seen = false
+    for (k, old) in members(v) {
+        if k == key { o.push(k, x.clone()); seen = true } else { o.push(k, old.clone()) }
+    }
+    if !seen { o.push(key, x.clone()) }
+    o.finish()
+}
+
+/// Text as it is, everything else as JSON.
+pub fn display(v: std.json.Value) -> str {
+    if v is .Str(s) { return s.clone() }
+    v.encode()
+}
+
+/// Reads `$.body.items[0].id`; the leading `$.` is optional.
+pub fn path_get(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let p = path.clone()
+    if p.starts_with("$.") { p = p[2..].clone() } else if p == "$" { return .Some(root.clone()) }
+    let cur = root.clone()
+    for raw in p.replace("[", ".[").split(".") {
+        if raw.is_empty() { continue }
+        if raw.starts_with("[") && raw.ends_with("]") {
+            let i = std.num.parse_u64(raw[1..raw.len() - 1]) ?? return .None
+            let .Some(next) = cur.at_view(i) else { return .None }
+            let owned = next.to_owned()
+            cur = move owned
+        } else {
+            let .Some(next) = cur.get_view(raw) else { return .None }
+            let owned = next.to_owned()
+            cur = move owned
+        }
+    }
+    .Some(cur)
+}
+
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a.is_number() && b.is_number() { return (a.as_f64() ?? 0.0) == (b.as_f64() ?? 1.0) }
+    if a.is_array() && b.is_array() {
+        let xs = items(a)
+        let ys = items(b)
+        if xs.len() != ys.len() { return false }
+        for i in 0..xs.len() { if !same(xs[i], ys[i]) { return false } }
+        return true
+    }
+    if a.is_object() && b.is_object() {
+        let xs = members(a)
+        if xs.len() != members(b).len() { return false }
+        for (k, x) in xs {
+            let .Some(y) = b.get_view(k) else { return false }
+            if !same(x, y) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Replaces each `{{name}}` in `s`.
+pub fn fill(s: str, vars: std.json.Value) -> str fails { Fail } {
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let open = s.find_from("{{", pos) ?? { break }
+        let close = s.find_from("}}", open) ?? { break }
+        out.push(s[pos..open])
+        let name = s[open + 2..close].trim()
+        let .Some(v) = path_get(vars, name) else { fail Fail { why: "unknown variable {{$name}}" } }
+        out.push(display(v))
+        pos = close + 2
+    }
+    out.push(s[pos..])
+    out
+}
+
+/// Fills every text inside `v`. A text that is only `{{name}}` becomes that value, type included.
+pub fn fill_value(v: std.json.Value, vars: std.json.Value) -> std.json.Value fails { Fail } {
+    match v {
+        .Str(s) => {
+            let t = s.trim()
+            if t.starts_with("{{") && t.ends_with("}}") && t.len() > 4 {
+                let inner = t[2..t.len() - 2].trim()
+                if !inner.contains("{{") {
+                    if path_get(vars, inner) is .Some(x) { return x.clone() }
+                    fail Fail { why: "unknown variable {{$inner}}" }
+                }
+            }
+            .Str(fill(s, vars)?)
+        }
+        .List(_) => {
+            let out: Vec<std.json.Value> = []
+            for x in items(v) { out.push(fill_value(x, vars)?) }
+            list_of(out)
+        }
+        .Object { .. } => {
+            let o = std.json.object()
+            for (k, x) in members(v) { o.push(fill(k, vars)?, fill_value(x, vars)?) }
+            o.finish()
+        }
+        _ => v.clone()
+    }
+}
+
+pub const MASK: str = "********"
+
+priv fn secret_name(key: str) -> bool {
+    // access_token, X-Auth-Token and accessToken are all "...token".
+    let k = std.text.ascii_lower_str(key).replace("_", "").replace("-", "")
+    k.ends_with("authorization") || k == "cookie" || k == "setcookie" || k.ends_with("apikey") || k.ends_with("secret")
+        || k.ends_with("token") || k == "jwt" || k.contains("password") || k == "passwd" || k == "passphrase"
+}
+
+/// Hides known secret values wherever they appear in `s`, also as they look inside a URL or JSON text.
+pub fn hide(s: str, secrets: Vec<str>) -> str {
+    let out = s.clone()
+    for x in secrets {
+        if x.len() < 4 { continue }
+        out = out.replace(x, MASK)
+        let coded = infuse.client.escaped(x)
+        if coded != x { out = out.replace(coded, MASK).replace(coded.replace("%20", "+"), MASK) }
+        let quoted = jstr(x).encode()
+        let inner = quoted[1..quoted.len() - 1].clone()
+        if inner != x { out = out.replace(inner, MASK) }
+    }
+    out
+}
+
+/// Hides the values of secret-named members in a URL or a query string.
+priv fn hide_query(s: str, whole: bool) -> str {
+    let from: u64 = if whole { 0 } else { (s.find("?") ?? return s.clone()) + 1 }
+    let out: str = s[0..from].clone()
+    let first = true
+    let tail: str = s[from..].clone()
+    for part in tail.split("&") {
+        if !first { out.push("&") }
+        first = false
+        let cut = part.find("=") ?? part.len()
+        if cut < part.len() && secret_name(part[0..cut]) { out.push(part[0..cut + 1]); out.push(MASK) } else { out.push(part) }
+    }
+    out
+}
+
+/// Hides secret values, and with `names` also every member that is named like a secret.
+pub fn mask(v: std.json.Value, secrets: Vec<str>, names: bool) -> std.json.Value {
+    match v {
+        .Str(s) => .Str(hide(s, secrets))
+        .List(_) => {
+            let out: Vec<std.json.Value> = []
+            for x in items(v) { out.push(mask(x, secrets, names)) }
+            list_of(out)
+        }
+        .Object { .. } => {
+            let o = std.json.object()
+            for (k, x) in members(v) {
+                if names && secret_name(k) && !x.is_null() && !x.is_object() && !x.is_array() { o.push(k, jstr(MASK)) }
+                else if names && x is .Str(s) && (k == "url" || k == "query") { o.push(k, jstr(hide(hide_query(s, k == "query"), secrets))) }
+                else { o.push(k, mask(x, secrets, names)) }
+            }
+            o.finish()
+        }
+        _ => v.clone()
+    }
+}

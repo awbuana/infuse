@@ -1,0 +1,105 @@
+/// Takes the pictures. Each one is drawn by a window of its own that has no screen and knows only the
+/// masked scene it was given, so nothing else can end up in the file.
+namespace infuse.app.booth
+
+struct Order { id: u64, scene: str }
+struct Done { id: u64, png: Vec<u8> = [], cut: bool = false, text: str = "", error: str = "" }
+
+/// Orders for the window and what came back. An order without a scene asks what the window shows.
+/// The window does the drawing itself, because only its thread may.
+pub struct Peek { live: bool = false, next: u64 = 1, orders: Vec<Order> = [], done: Vec<Done> = [] }
+
+const WAIT_MS: u64 = 15000
+
+/// The window's side, called between its turns: marks it open and fills the orders.
+fn serve(p: std.sync.Shared<std.sync.Mutex<Peek>>, s: infuse.app.State) needs { ui.WindowHost, std.sys.Clock } {
+    let orders = std.sync.Shared.with_mutex(p) { mut k => k.live = true; std.mem.replace(mut k.orders, []) }
+    for o in orders {
+        let d = if o.scene.is_empty() { Done { id: o.id, text: s.outline().encode() } } else {
+            try { let made = shoot(o.scene)?; Done { id: o.id, png: made.png.clone(), cut: made.cut } } catch { infuse.Fail { why } => Done { id: o.id, error: why } }
+        }
+        std.sync.Shared.with_mutex(p) { mut k => if k.done.len() > 8 { k.done = [] }; k.done.push(d.clone()) }
+    }
+}
+
+priv fn order(p: std.sync.Shared<std.sync.Mutex<Peek>>, scene: str) -> Done needs { std.sys.Clock } fails { infuse.Fail } {
+    let id = std.sync.Shared.with_mutex(p) { mut k =>
+        if k.live { let n = k.next; k.next += 1; k.orders.push(Order { id: n, scene: scene.clone() }); n } else { 0 }
+    }
+    if id == 0 { fail infuse.Fail { why: "screenshots need the Infuse window. Stop 'infuse serve' and open it with: infuse app" } }
+    for _ in 0..WAIT_MS / 10 {
+        let got: Option<Done> = std.sync.Shared.with_mutex(p) { mut k =>
+            let out: Option<Done> = .None
+            for d in k.done { if d.id == id { out = .Some(d.clone()) } }
+            k.done.retain { d => d.id != id }
+            out
+        }
+        if got is .Some(d) {
+            if !d.error.is_empty() { fail infuse.Fail { why: d.error.clone() } }
+            return d.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sync.Shared.with_mutex(p) { mut k => k.orders.retain { o => o.id != id } }
+    fail infuse.Fail { why: "the Infuse window is busy and did not draw the picture" }
+}
+
+pub layer Booth(p: std.sync.Shared<std.sync.Mutex<Peek>>): infuse.shots.Camera needs { std.sys.Clock } {
+    fn showing() -> str fails { infuse.Fail } { order(p, "")?.text }
+    fn shoot(scene: str) -> infuse.shots.Picture fails { infuse.Fail } { let d = order(p, scene)?; infuse.shots.Picture { png: d.png.clone(), cut: d.cut } }
+}
+
+/// How many rows are left without the empty ones at the bottom, apart from a margin.
+priv fn kept(px: Vec<u8>, w: u64, h: u64) -> u64 {
+    let last = (h - 1) * w * 4
+    let y = h
+    while y > 1 {
+        let row = (y - 1) * w * 4
+        for i in 0..w * 4 { if px[row + i] != px[last + i % 4] { return std.num.min(y + 32, h) } }
+        y -= 1
+    }
+    h
+}
+
+/// The last drawn frame as PNG. `trim` cuts the empty bottom off.
+fn capture(sh: ui.Window, trim: bool) -> Option<Vec<u8>> needs { ui.WindowHost } {
+    let size = sh.pixel_size()
+    if size.is_empty() { return .None }
+    let total = size.byte_len()
+    let px: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut px, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total { return .None }
+    let rgba: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        rgba.push(px.get(i + 2)); rgba.push(px.get(i + 1)); rgba.push(px.get(i)); rgba.push(px.get(i + 3))
+        i += 4
+    }
+    let tall = if trim { kept(rgba, size.w.to_u64(), size.h.to_u64()) } else { size.h.to_u64() }
+    rgba.truncate(tall * size.w.to_u64() * 4)
+    match try image.png_encode(image.Image { w: size.w, h: tall.to_u32(), pixels: move rgba }) { .Ok(png) => .Some(png.clone()), .Err(_) => .None }
+}
+
+priv fn still(mut _s: infuse.app.State, move _m: infuse.app.Msg, mut _cmds: ui.Cmds<infuse.app.Msg>) {}
+
+priv fn shoot(scene: str) -> infuse.shots.Picture needs { ui.WindowHost, std.sys.Clock } fails { infuse.Fail } {
+    let r = ui.app.Runner.open_headless<infuse.app.Win, infuse.app.Msg>()
+    // Beside a real window an idle turn would otherwise wait for its events, up to two seconds.
+    r.set_idle_wait_ms(1)
+    let s = infuse.app.State.of_scene(infuse.parse_json(scene) ?? .Null, std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0)
+    let turns: u64 = 0
+    // A few turns, for the first layout and for symbols to load.
+    while turns < 8 && r.next(mut s, infuse.app.shell, infuse.app.draw, still) {
+        if turns == 0 { infuse.app.measure(mut r, mut s) }
+        r.invalidate(.Main)
+        turns += 1
+    }
+    let png: Option<Vec<u8>> = .None
+    let _ = r.with_window(.Main) { mut w => png = capture(w, s.only == "run") }
+    r.close()
+    let .Some(bytes) = move png else { fail infuse.Fail { why: "the picture could not be drawn" } }
+    infuse.shots.Picture { png: move bytes, cut: s.cut }
+}

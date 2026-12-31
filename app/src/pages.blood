@@ -1,0 +1,318 @@
+/// The pages that are read like a notebook: a test and its runs, a feature, and a written page.
+namespace infuse.app
+
+/// How a test stands, as a symbol.
+priv fn standing(mut v: ui.View<Msg>, key: str, id: u64, good: bool, busy: bool) {
+    v.row(key, ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+        if busy { ui.kit.spinner(mut v, "s", 12.0, muted()) }
+        else if id == 0 { icon(mut v, "i", "circle.dashed", 11.0, rgb(FAINT)); v.describe_label("Not run yet") }
+        else if good { icon(mut v, "i", "checkmark.circle.fill", 11.0, rgb(GREEN)); v.describe_label("Passed") }
+        else { icon(mut v, "i", "xmark.circle.fill", 11.0, rgb(RED)); v.describe_label("Failed") }
+    }
+}
+
+/// How many tests of a group passed their last full run, and whether one failed.
+priv fn State.score(s: State, tests: Vec<str>) -> (u64, bool) {
+    let good: u64 = 0
+    let bad = false
+    for n in tests { let (id, ok) = s.newest_run(n, true); if ok { good += 1 } else if id > 0 { bad = true } }
+    (good, bad)
+}
+
+/// The tests in the list, under their project and feature.
+fn test_rows(mut v: ui.View<Msg>, s: State) -> (u64, u64) {
+    let shown: u64 = 0
+    let all: u64 = 0
+    let project = "\n"
+    for g in s.groups() {
+        let fits: Vec<str> = []
+        for n in g.tests { all += 1; if s.finds("${g.project} ${g.feature} $n") { fits.push(n.clone()) } }
+        if fits.is_empty() { continue }
+        shown += fits.len()
+        let loose = g.project.is_empty() && g.feature.is_empty()
+        if g.project != project {
+            project = g.project.clone()
+            if !project.is_empty() {
+                let st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 2.0 } })
+                v.row("p.$project", ui.Box { style: st }) { mut v => line(mut v, "t", project, 11.0, ui.FACE_MEDIUM, rgb(FAINT)) }
+            }
+        }
+        if !loose {
+            let on = s.on_feature && s.project == g.project && s.feature == g.feature
+            let (good, bad) = s.score(g.tests)
+            let title = if g.feature.is_empty() { "Other tests" } else { g.feature.clone() }
+            row(mut v, "f.${g.project}.${g.feature}", on, Msg.Feature { project: g.project.clone(), feature: g.feature.clone() }) { mut v =>
+                v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    line(mut v, "n", title, 13.0, ui.FACE_SEMIBOLD, ink())
+                    say(mut v, "c", "$good/${g.tests.len()}", 11.0, ui.FACE_MEDIUM, if bad { rgb(RED) } else if good == g.tests.len() { rgb(GREEN) } else { rgb(FAINT) })
+                    icon_button(mut v, "run", "play.fill", "Run all tests of $title", muted(), s.is_running(feature_key(g.project, g.feature)), Msg.RunFeature { project: g.project.clone(), feature: g.feature.clone() })
+                }
+            }
+        } else if shown > fits.len() {
+            let st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 2.0 } })
+            v.row("loose", ui.Box { style: st }) { mut v => line(mut v, "t", "Not filed under a feature", 11.0, ui.FACE_MEDIUM, rgb(FAINT)) }
+        }
+        for name in fits {
+            let (id, ok) = s.newest_run(name, true)
+            row(mut v, "t.$name", s.chosen == name && !s.pinned, Msg.Test { name: name.clone() }) { mut v =>
+                v.row("top", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                    if !loose { v.spacer("in", .Fixed(4.0), .Fixed(1.0)) }
+                    standing(mut v, "s", id, ok, s.is_running(name))
+                    line(mut v, "n", name, 13.0, ui.FACE_REGULAR, ink())
+                    icon_button(mut v, "run", "play.fill", "Run $name", rgb(FAINT), false, Msg.Run { name: name.clone() })
+                }
+            }
+        }
+    }
+    (shown, all)
+}
+
+fn doc_rows(mut v: ui.View<Msg>, s: State) -> (u64, u64) {
+    let shown: u64 = 0
+    let all: u64 = 0
+    for x in s.list("doc") {
+        let file = infuse.text_at(x, "name", "")
+        let b = infuse.at(x, "body")
+        all += 1
+        let from = infuse.text_at(b, "test", infuse.text_at(b, "feature", ""))
+        if !s.finds("${infuse.text_at(b, "title", "")} $file $from ${infuse.text_at(b, "project", "")}") { continue }
+        shown += 1
+        row(mut v, "d.$file", s.chosen == file, Msg.Doc { file: file.clone() }) { mut v =>
+            v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                line(mut v, "n", infuse.text_at(b, "title", file), 13.0, ui.FACE_MEDIUM, ink())
+                if !infuse.at(b, "passed").is_null() { let ok = infuse.bool_at(b, "passed", false); say(mut v, "m", if ok { "Passed" } else { "Failed" }, 11.0, ui.FACE_MEDIUM, rgb(if ok { GREEN } else { RED })) }
+            }
+            line(mut v, "f", file, 11.0, ui.FACE_REGULAR, rgb(FAINT))
+        }
+    }
+    (shown, all)
+}
+
+/// One line per check: what was found, or what is expected before the step has run.
+priv fn check_rows(mut v: ui.View<Msg>, c: Cell, w: f32) {
+    let done = infuse.items(infuse.at(c.done, "checks"))
+    for j in 0..done.len() {
+        let x = done[j]
+        let ok = infuse.bool_at(x, "ok", false)
+        v.row_at("k", j, ui.Box { gap: 7.0 }) { mut v =>
+            v.row("i", ui.Box { w: .Fixed(14.0), h: .Fixed(18.0), align: .Center }) { mut v => icon(mut v, "m", if ok { "checkmark" } else { "xmark" }, 9.0, rgb(if ok { GREEN } else { RED })) }
+            let bits: Vec<Bit> = [Bit { text: infuse.text_at(x, "path", ""), color: INK }, Bit { text: " is ${infuse.suite.short(infuse.at(x, "actual"))}" }]
+            if !ok { bits.push(Bit { text: ", expected ${infuse.suite.wish(infuse.at(x, "expected"))}", color: RED }) }
+            flow(mut v, "t", bits, w - 21.0, 12.0, MUTED)
+        }
+    }
+    if !done.is_empty() || !infuse.at(c.done, "error").is_null() { return }
+    let want = infuse.members(infuse.at(c.spec, "expect"))
+    for j in 0..want.len() {
+        v.row_at("e", j, ui.Box { gap: 7.0 }) { mut v =>
+            v.row("i", ui.Box { w: .Fixed(14.0), h: .Fixed(18.0), align: .Center }) { mut v => icon(mut v, "m", "circle", 7.0, rgb(FAINT)) }
+            flow(mut v, "t", [Bit { text: want[j].0.clone(), color: MUTED }, Bit { text: " is expected ${infuse.suite.wish(want[j].1)}" }], w - 21.0, 12.0, FAINT)
+        }
+    }
+}
+
+priv fn kind_name(c: Cell) -> str {
+    let k = c.kind
+    if k == "reset_mocks" && infuse.bool_at(c.spec, "remove_mocks", false) { return "Remove mocks" }
+    match k { "request" => "Request", "sql" => "SQL", "token" => "Token", "mock" => "Mock", "mock_calls" => "Mock calls", "reset_mocks" => "Clear the call log", "set" => "Values", _ => k.clone() }
+}
+
+/// The small facts under a cell's code.
+priv fn facts(c: Cell) -> str {
+    let out = ""
+    let saves = ""
+    for (k, _) in infuse.members(infuse.at(c.spec, "save")) { if !saves.is_empty() { saves.push(", ") }; saves.push(k) }
+    if !saves.is_empty() { out.push("Keeps $saves for later steps") }
+    let ms = infuse.num_at(c.spec, "wait_ms", 0)
+    if ms > 0 { if !out.is_empty() { out.push("   ") }; out.push("Tries again for up to ${(ms + 999) / 1000} s") }
+    if infuse.bool_at(c.spec, "always", false) { if !out.is_empty() { out.push("   ") }; out.push("Runs even after a failure") }
+    out
+}
+
+/// One step: its code, and under it what came back.
+priv fn step_cell(mut v: ui.View<Msg>, s: State, ix: u64, wide: f32) {
+    let c = s.cells[ix]
+    let w = wide - 34.0
+    let status = infuse.text_at(c.done, "status", "")
+    let live = s.only.is_empty() && !s.pinned && s.saved("test", s.chosen) is .Some(_)
+    let busy = s.is_running(step_key(s.chosen, c.at))
+    let r = infuse.at(c.done, "result")
+    v.row_at("cell", ix, ui.Box { gap: 8.0 }) { mut v =>
+        // The number and state stand in the margin, as in a notebook.
+        v.col("margin", ui.Box { w: .Fixed(26.0), gap: 3.0, align: .Center }) { mut v =>
+            v.row("n", ui.Box { h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                if busy { ui.kit.spinner(mut v, "s", 13.0, muted()) }
+                else if status == "passed" { icon(mut v, "i", "checkmark.circle.fill", 13.0, rgb(GREEN)); v.describe_label("Passed") }
+                else if status == "failed" { icon(mut v, "i", "xmark.circle.fill", 13.0, rgb(RED)); v.describe_label("Failed") }
+                else { say(mut v, "t", "${c.at}", 12.0, ui.FACE_MEDIUM, rgb(FAINT)) }
+            }
+        }
+        v.col("body", ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                line(mut v, "t", c.name, 13.0, ui.FACE_MEDIUM, ink())
+                pill(mut v, "k", if c.about.is_empty() { kind_name(c) } else { "${kind_name(c)}  ${c.about}" }, .Plain, "")
+                if s.only.is_empty() {
+                    if c.code.doc.len() > 0 { icon_button(mut v, "copy", if s.copied == 10 + ix { "checkmark" } else { "doc.on.doc" }, if c.kind == "request" { "Copy as curl" } else { "Copy" }, if s.copied == 10 + ix { rgb(GREEN) } else { rgb(FAINT) }, false, Msg.CopyCell(ix)) }
+                    if c.kind == "request" || c.kind == "sql" { icon_button(mut v, "edit", "square.and.pencil", "Open in an editor", rgb(FAINT), false, Msg.EditCell(ix)) }
+                    if live { icon_button(mut v, "run", "play.fill", "Run only this step", muted(), busy, Msg.RunStep(c.at)) }
+                }
+            }
+            if c.code.doc.len() > 0 { code(mut v, "code", c.name, "", c.code, s.cw, .Fixed(c.code.tall(s.most()))) { move event => Msg.Inside { cell: ix, part: 0, event: move event } } }
+            let small = facts(c)
+            if !small.is_empty() { line(mut v, "facts", small, 11.0, ui.FACE_REGULAR, rgb(FAINT)) }
+            let from = infuse.num_at(c.done, "from", 0)
+            let n = infuse.num_at(r, "status", 0)
+            let bar = n > 0 || (c.kind == "sql" && !r.is_null()) || c.kind == "mock" || c.kind == "mock_calls" && !r.is_null() || from > 0 || c.changed || status == "skipped" || status == "not run"
+            if bar {
+                v.row("bar", ui.Box { h: .Fixed(if c.kind == "request" && !r.is_null() { CTL } else { 22.0 }), gap: 8.0, align: .Center }) { mut v =>
+                    if n > 0 && c.kind == "request" { pill(mut v, "s", "$n", status_tone(n), "") }
+                    if c.kind == "sql" && !r.is_null() {
+                        let rows = infuse.at(r, "rows").len()
+                        pill(mut v, "s", if infuse.at(r, "columns").len() == 0 { "${infuse.num_at(r, "rows_affected", 0)} changed" } else if rows == 1 { "1 row" } else { "$rows rows" }, .Blue, "")
+                    }
+                    if c.kind == "mock" { pill(mut v, "s", "Answers ${infuse.num_at(infuse.at(c.spec, "response"), "status", 200)}", status_tone(infuse.num_at(infuse.at(c.spec, "response"), "status", 200)), "") }
+                    if c.kind == "mock_calls" && !r.is_null() { let k = infuse.num_at(r, "count", 0); pill(mut v, "s", if k == 1 { "1 call" } else { "$k calls" }, .Blue, "") }
+                    let words = if !infuse.at(r, "duration_ms").is_null() { "${infuse.num_at(r, "duration_ms", 0)} ms" } else { "" }
+                    let tries = infuse.num_at(c.done, "tries", 0)
+                    if tries > 1 { words.push("   $tries tries") }
+                    if from > 0 { words.push("   from run $from") }
+                    if c.changed { words.push("Changed since it last ran") }
+                    if status == "skipped" { words.push("Skipped after the failure") }
+                    if status == "not run" { words.push("Not run yet") }
+                    line(mut v, "w", words.trim(), 12.0, ui.FACE_REGULAR, if c.changed { rgb(AMBER) } else { rgb(FAINT) })
+                    if c.kind == "request" && !r.is_null() && s.only.is_empty() { segs(mut v, "tab", ["Body", "Headers"], c.tab) { k => Msg.CellTab { cell: ix, n: k } } }
+                }
+            }
+            let why = infuse.text_at(c.done, "error", "")
+            if !why.is_empty() { flow(mut v, "why", [Bit { text: why, color: RED }], w, 12.0, RED) }
+            if !c.rows.is_empty() {
+                grid(mut v, "rows", c.rows, w)
+                let all = infuse.at(r, "rows").len()
+                if all > SHOWN_ROWS { line(mut v, "more", "${all - SHOWN_ROWS} more rows are not shown. Open it in the SQL editor to see them.", 11.0, ui.FACE_REGULAR, rgb(FAINT)) }
+            } else if c.out.doc.len() > 0 { code(mut v, "out", "Result", "", c.out, s.cw, .Fixed(c.out.tall(s.most()))) { move event => Msg.Inside { cell: ix, part: 1, event: move event } } }
+            check_rows(mut v, c, w)
+        }
+    }
+}
+
+/// All cells, one under the other.
+fn cells(mut v: ui.View<Msg>, s: State, w: f32) {
+    for i in 0..s.cells.len() {
+        if s.only == "run" && s.step > 0 && s.cells[i].at != s.step { continue }
+        if s.cells[i].blocks.is_empty() { step_cell(mut v, s, i, w) }
+        else { v.row_at("note", i, ui.Box {}) { mut v => v.spacer("in", .Fixed(34.0), .Fixed(1.0)); rich(mut v, s, i, s.cells[i].blocks, w - 34.0) } }
+    }
+}
+
+/// The room for text on a page of the window.
+fn page_w(v: ui.View<Msg>) -> f32 { v.vp().w - 192.0 - 272.0 - 12.0 - 34.0 - 8.0 }
+
+priv fn trail(project: str, feature: str) -> str { if project.is_empty() { feature.clone() } else if feature.is_empty() { project.clone() } else { "$project  ›  $feature" } }
+
+/// A test with its newest run, or an earlier run as it was.
+fn book(mut v: ui.View<Msg>, s: State, w: f32) {
+    let d = s.detail
+    let b = s.saved("test", s.chosen) ?? .Null
+    let real = s.only.is_empty()
+    let known = !b.is_null() && real
+    let from = if known { b.clone() } else { d.clone() }
+    let where = trail(infuse.text_at(from, "project", ""), infuse.text_at(from, "feature", ""))
+    let ran = !d.is_null()
+    let ok = infuse.bool_at(d, "passed", false)
+    let only = infuse.num_at(d, "only", 0)
+    v.row("title", ui.Box { h: .Fixed(CTL), gap: 8.0, align: .Center }) { mut v =>
+        heading(mut v, s.chosen)
+        if ran { pill(mut v, "p", if only > 0 { if ok { "Step $only passed" } else { "Step $only failed" } } else if ok { "Passed" } else { "Failed" }, if ok { .Green } else { .Red }, if ok { "checkmark" } else { "xmark" }) }
+        if known {
+            icon_button(mut v, "place", "folder", "Move to a project and feature", muted(), false, Msg.Ask(.Place))
+            icon_button(mut v, "delete", "trash", "Delete", muted(), false, Msg.Ask(.Remove))
+            button(mut v, "run", if s.pinned { "Run now" } else { "Run all" }, Press { kind: .Main, icon: "play.fill", keys: "⌘↵", busy: s.is_running(s.chosen) }, Msg.Run { name: s.chosen.clone() })
+        }
+    }
+    v.row("about", ui.Box { h: .Fixed(18.0), gap: 14.0, align: .Center }) { mut v =>
+        if !where.is_empty() { say(mut v, "where", where, 12.0, ui.FACE_MEDIUM, muted()) }
+        line(mut v, "when", if ran { "Run ${infuse.num_at(d, "id", 0)}   ${wall(infuse.text_at(d, "at", "just now"), s.zone)}   ${infuse.num_at(d, "duration_ms", 0)} ms   ${infuse.text_at(d, "environment", "")}" } else { "Not run yet" }, 12.0, ui.FACE_REGULAR, rgb(FAINT))
+    }
+    if s.pinned && known { alert(mut v, "old", .Blue, "", "This is an earlier run, shown as the test was then.", "Show the newest", Msg.Newest) }
+    let about = infuse.text_at(from, "description", "")
+    if real {
+        v.scroll("cells.${s.chosen}.${if s.pinned { s.event } else { 0 }}", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+            if !about.is_empty() { rich_text(mut v, "about", about, w) }
+            cells(mut v, s, w)
+            v.spacer("end", .Fill, .Fixed(16.0))
+        }
+    } else {
+        v.col("cells", ui.Box { gap: 18.0 }) { mut v =>
+            if !about.is_empty() && s.step == 0 { rich_text(mut v, "about", about, w) }
+            cells(mut v, s, w)
+        }
+    }
+}
+
+/// A paragraph of a person's or an agent's words.
+priv fn rich_text(mut v: ui.View<Msg>, key: str, text: str, w: f32) { flow(mut v, key, bits_of(text.replace("\n", " ")), w, 13.0, MUTED) }
+
+fn feature_page(mut v: ui.View<Msg>, s: State, w: f32) {
+    let tests: Vec<str> = []
+    for g in s.groups() { if g.project == s.project && g.feature == s.feature { for n in g.tests { tests.push(n.clone()) } } }
+    let (good, bad) = s.score(tests)
+    let busy = s.is_running(feature_key(s.project, s.feature))
+    let page = s.page_of(s.project, s.feature)
+    v.row("title", ui.Box { h: .Fixed(CTL), gap: 8.0, align: .Center }) { mut v =>
+        heading(mut v, if s.feature.is_empty() { "Other tests" } else { s.feature.clone() })
+        pill(mut v, "p", "$good of ${tests.len()} passed", if bad { .Red } else if good == tests.len() { .Green } else { .Plain }, "")
+        if page is .Some((file, _)) { button(mut v, "doc", "Open its page", Press { icon: "doc.text" }, Msg.Doc { file: file.clone() }) }
+        else { button(mut v, "write", "Write a page", Press { icon: "doc.badge.plus", busy: s.is_running("write") }, Msg.WriteDoc) }
+        button(mut v, "run", "Run all", Press { kind: .Main, icon: "play.fill", keys: "⌘↵", busy }, Msg.RunFeature { project: s.project.clone(), feature: s.feature.clone() })
+    }
+    if !s.project.is_empty() { v.row("about", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => line(mut v, "where", s.project, 12.0, ui.FACE_MEDIUM, muted()) } }
+    v.scroll("feature.${s.project}.${s.feature}", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0..s.cells.len() { v.col_at("words", i, ui.Box {}) { mut v => rich(mut v, s, i, s.cells[i].blocks, w); v.spacer("gap", .Fill, .Fixed(14.0)) } }
+        for n in tests {
+            let (id, ok) = s.newest_run(n, true)
+            let b = s.saved("test", n) ?? .Null
+            row(mut v, "t.$n", false, Msg.Test { name: n.clone() }) { mut v =>
+                v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    standing(mut v, "s", id, ok, s.is_running(n))
+                    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                        line(mut v, "n", n, 13.0, ui.FACE_MEDIUM, ink())
+                        let about = infuse.text_at(b, "description", "")
+                        if !about.is_empty() { line(mut v, "a", about, 12.0, ui.FACE_REGULAR, rgb(FAINT)) }
+                    }
+                    for e in s.list("runs") {
+                        if infuse.num_at(e, "id", 0) == id { say(mut v, "at", "${clock(wall(infuse.text_at(e, "at", ""), s.zone), newest(s))}   ${infuse.text_at(e, "d", "0")} ms", 11.0, ui.FACE_REGULAR, rgb(FAINT)); break }
+                    }
+                    icon_button(mut v, "run", "play.fill", "Run $n", muted(), false, Msg.Run { name: n.clone() })
+                }
+            }
+        }
+    }
+}
+
+fn doc_page(mut v: ui.View<Msg>, s: State, w: f32) {
+    let d = s.detail
+    let b = s.saved("doc", s.chosen) ?? .Null
+    let from = infuse.text_at(b, "test", "")
+    let (project, feature) = (infuse.text_at(b, "project", ""), infuse.text_at(b, "feature", ""))
+    let live = !from.is_empty() || !project.is_empty() || !feature.is_empty()
+    v.row("title", ui.Box { h: .Fixed(CTL), gap: 8.0, align: .Center }) { mut v =>
+        heading(mut v, infuse.text_at(b, "title", s.chosen))
+        icon_button(mut v, "delete", "trash", "Remove from this list", muted(), false, Msg.Ask(.Remove))
+        if live {
+            button(mut v, "open", if from.is_empty() { "Open the tests" } else { "Open the test" }, Press {}, if from.is_empty() { Msg.Feature { project: project.clone(), feature: feature.clone() } } else { Msg.Test { name: from.clone() } })
+            button(mut v, "run", "Run again", Press { kind: .Main, icon: "play.fill", keys: "⌘↵", busy: s.is_running(s.chosen), off: infuse.bool_at(d, "edited", false) }, Msg.Refresh)
+        }
+    }
+    v.row("about", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
+        line(mut v, "file", if infuse.text_at(d, "dir", "").is_empty() { s.chosen.clone() } else { "${infuse.text_at(d, "dir", "")}/${s.chosen}" }, 12.0, ui.FACE_REGULAR, rgb(FAINT))
+    }
+    if infuse.bool_at(d, "edited", false) && live { alert(mut v, "edited", .Blue, "", "This file was edited by hand, so Infuse will not write over it.", "", Msg.Hush) }
+    if infuse.bool_at(d, "gone", false) { empty(mut v, "doc.text", "The file is gone", "It is no longer in the docs folder.", "Remove from this list", Msg.Ask(.Remove)); return }
+    v.scroll("page.${s.chosen}", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..s.cells.len() {
+            let blocks = s.cells[i].blocks
+            rich(mut v, s, i, blocks, std.f32.min(w, 760.0))
+        }
+        v.spacer("end", .Fill, .Fixed(24.0))
+    }
+}

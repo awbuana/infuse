@@ -1,0 +1,101 @@
+/// Turns JSON objects into lines a person can edit, and back.
+namespace infuse.app
+
+/// A value as it appears after the separator: text as it is, unless it would read back as
+/// something else, and everything else as JSON.
+priv fn shown(v: std.json.Value) -> str {
+    let .Str(s) = v else { return v.encode() }
+    let odd = s.contains("\n") || s.trim() != s || (try std.json.Value.parse(s)) is .Ok(_)
+    if odd { v.encode() } else { s.clone() }
+}
+
+priv fn read(s: str) -> std.json.Value {
+    if (try std.json.Value.parse(s)) is .Ok(v) { return v.clone() }
+    infuse.jstr(s)
+}
+
+/// One `name = value` line per member. An object that cannot be written that way comes back as JSON.
+fn to_lines(v: std.json.Value, sep: str) -> str {
+    let out = ""
+    for (k, x) in infuse.members(v) {
+        if !out.is_empty() { out.push("\n") }
+        out.push(k)
+        out.push(sep)
+        out.push(shown(x))
+    }
+    if infuse.members(v).is_empty() { return "" }
+    if (try from_lines(out, sep)) is .Ok(back) && back == v { return out }
+    pretty(v)
+}
+
+/// Reads `name = value` lines, or one JSON object. Values that are JSON keep their type.
+fn from_lines(text: str, sep: str) -> std.json.Value fails { infuse.Fail } {
+    let all = text.trim()
+    if all.starts_with("{") && all.ends_with("}") {
+        if (try std.json.Value.parse(all)) is .Ok(v) && v.is_object() { return v.clone() }
+    }
+    let mark = sep.trim()
+    let out = std.json.object().finish()
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let cut = line.find(mark) ?? fail infuse.Fail { why: "'$line' needs a '$mark' between name and value" }
+        let name: str = line[0..cut].trim().clone()
+        if name.is_empty() { fail infuse.Fail { why: "'$line' has no name" } }
+        out = infuse.with(out, name, read(line[cut + mark.len()..].trim()))
+    }
+    out
+}
+
+fn pretty(v: std.json.Value) -> str {
+    let raw = v.encode()
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// A body for reading: JSON indented, text as it is, and never more than the window can hold.
+fn readable(v: std.json.Value) -> str {
+    let s = match v { .Null => "", .Str(s) => s.clone(), _ => pretty(v) }
+    if s.len() <= 1000000 { return s }
+    let cut = std.text.floor_char_boundary(s, 1000000)
+    "${s[0..cut]}\n... cut here: the whole text is ${s.len()} bytes"
+}
+
+/// Query results as an aligned text table.
+fn table(r: std.json.Value) -> str {
+    let cols = infuse.items(infuse.at(r, "columns"))
+    let rows = infuse.items(infuse.at(r, "rows"))
+    if cols.is_empty() { return "" }
+    let names: Vec<str> = []
+    for c in cols { names.push(infuse.display(c)) }
+    let cells: Vec<Vec<str>> = []
+    let wide: Vec<u64> = []
+    for n in names { wide.push(std.text.char_count(n)) }
+    for row in rows {
+        let line: Vec<str> = []
+        for i in 0..names.len() {
+            let x = infuse.at(row, names[i])
+            let s = if x.is_null() { "NULL" } else { infuse.display(x).replace("\n", " ") }
+            if std.text.char_count(s) > 60 { s = "${s[0..std.text.floor_char_boundary(s, 57)]}..." }
+            wide[i] = std.num.max(wide[i], std.text.char_count(s))
+            line.push(s)
+        }
+        cells.push(move line)
+    }
+    let out = ""
+    push_row(mut out, names, wide)
+    out.push("\n")
+    for i in 0..wide.len() {
+        if i > 0 { out.push("  ") }
+        for _ in 0..wide[i] { out.push("-") }
+    }
+    for line in cells { out.push("\n"); push_row(mut out, line, wide) }
+    out
+}
+
+priv fn push_row(mut out: str, cells: Vec<str>, wide: Vec<u64>) {
+    for i in 0..cells.len() {
+        if i > 0 { out.push("  ") }
+        out.push(cells[i])
+        if i + 1 < cells.len() { for _ in std.text.char_count(cells[i])..wide[i] { out.push(" ") } }
+    }
+}

@@ -1,0 +1,75 @@
+namespace infuse.app
+
+priv fn press(mut c: Code, move kind: ui.InputKind, mods: ui.Mods) -> Wish {
+    c.input(ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 100.0 }, mods, time_ns: 0 }, 7.0)
+}
+priv fn key(mut c: Code, k: ui.KeyIn) -> Wish { press(mut c, .Key { key: k, repeat: false }, ui.Mods {}) }
+priv fn cmd(mut c: Code, ch: u32) -> Wish { press(mut c, .Key { key: .Char { ch }, repeat: false }, ui.Mods { cmd: true }) }
+
+test "typing, new lines, undo and redo" {
+    let c = Code.new("")
+    assert c.insert("  one") == .Changed
+    assert key(mut c, .Enter) == .Changed
+    let _ = c.insert("two")
+    assert c.text() == "  one\n  two"
+    assert key(mut c, .Backspace) == .Changed
+    assert c.text() == "  one\n  tw"
+    while cmd(mut c, 'z') == .Changed { }
+    assert c.text() == ""
+    while press(mut c, .Key { key: .Char { ch: 'z' }, repeat: false }, ui.Mods { cmd: true, shift: true }) == .Changed { }
+    assert c.text() == "  one\n  tw"
+}
+
+test "select all, cut and replace" {
+    let c = Code.new("a é z")
+    let _ = cmd(mut c, 'a')
+    assert cmd(mut c, 'c') == .Copy { text: "a é z" }
+    let _ = c.insert("b")
+    assert c.text() == "b"
+}
+
+test "the caret moves by whole characters" {
+    let c = Code.new("é€x")
+    let _ = key(mut c, .Right)
+    let _ = key(mut c, .Right)
+    let _ = key(mut c, .Backspace)
+    assert c.text() == "éx"
+    let _ = key(mut c, .End)
+    let _ = key(mut c, .Left)
+    let _ = key(mut c, .Delete)
+    assert c.text() == "é"
+}
+
+test "a password box is one line and gives nothing away" {
+    let c = Code.secret()
+    let _ = c.insert("p\nw")
+    assert c.text() == "pw"
+    let _ = cmd(mut c, 'a')
+    assert cmd(mut c, 'c') == .Nothing
+    assert cmd(mut c, 'x') == .Nothing
+    assert key(mut c, .Enter) == .Go
+}
+
+test "a read-only box can be copied but not changed" {
+    let c = Code.shown("ok")
+    assert c.insert("x") == .Nothing
+    let _ = cmd(mut c, 'a')
+    assert cmd(mut c, 'x') == .Nothing
+    assert cmd(mut c, 'c') == .Copy { text: "ok" }
+    assert key(mut c, .Backspace) == .Nothing
+    assert c.text() == "ok"
+}
+
+test "JSON colors cover the whole line, in order, without splitting characters" {
+    for l in ["  \"é\": \"a {{id}} b\\\" c\",", "\"open", "-1.5e+3, true, nüll }", "\"a\\", "", "{{x}}", "\"{{\"", "\"é{{b}}\""] {
+        let at: u64 = 0
+        for k in inks(l) {
+            assert k.from == at && k.to > k.from
+            assert std.text.floor_char_boundary(l, k.to) == k.to
+            at = k.to
+        }
+        assert at == l.len()
+    }
+    let got = inks("\"k\": \"{{v}}\"")
+    assert got[0].color == BLUE && got[3].color == VIOLET
+}

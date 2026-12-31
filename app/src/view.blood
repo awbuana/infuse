@@ -1,0 +1,525 @@
+/// Draws the window from its state.
+namespace infuse.app
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+/// A saved UTC time on this Mac's clock, as `2026-12-31 16:15:02`.
+fn wall(at: str, zone: i64) -> str {
+    match try std.time.parse_rfc3339(at) {
+        .Ok(t) => { let d = std.time.format_datetime_utc(std.time.at_offset(t, zone)); if d.len() < 19 { at.clone() } else { "${d[0..10]} ${d[11..19]}" } }
+        .Err(_) => at.clone()
+    }
+}
+
+/// `2026-12-31 09:15:02` as `09:15:02`, with the day unless it is `today`.
+fn clock(at: str, today: str) -> str {
+    if at.len() < 19 { return at.clone() }
+    if at.starts_with(today) && !today.is_empty() { at[11..19].clone() } else { "${at[0..10]} ${at[11..16]}" }
+}
+
+/// Where a connection leads: the part that matters before anyone writes to it.
+fn place(c: std.json.Value) -> str { "${infuse.text_at(c, "host", "?")}:${infuse.num_at(c, "port", 5432)}/${infuse.text_at(c, "database", "?")}" }
+
+fn is_local(c: std.json.Value) -> bool {
+    let h = infuse.text_at(c, "host", "")
+    h == "localhost" || h == "127.0.0.1" || h == "::1" || h.ends_with(".localhost")
+}
+
+priv fn place_pill(mut v: ui.View<Msg>, c: std.json.Value) {
+    pill(mut v, "host", place(c), if is_local(c) { .Plain } else { .Amber }, if is_local(c) { "" } else { "exclamationmark.triangle.fill" })
+}
+
+fn Section.icon(s: Section) -> str {
+    match s {
+        .Requests => "paperplane", .Sql => "tablecells", .Mocks => "square.stack.3d.up", .Connections => "cylinder.split.1x2"
+        .Environments => "slider.horizontal.3", .Tests => "checklist", .Docs => "doc.text", .Calls => "arrow.down.left", .History => "clock"
+    }
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, s: State) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 16.0, right: 6.0, bottom: 10.0 } })
+    v.col("side", ui.Box { w: .Fixed(192.0), h: .Fill, gap: 2.0, style: st }) { mut v =>
+        let head = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 12.0 } })
+        v.row("head", ui.Box { style: head }) { mut v => say(mut v, "name", "Infuse", 16.0, ui.FACE_SEMIBOLD, ink()) }
+        for i in 0..SECTIONS.len() {
+            let to = SECTIONS[i]
+            let on = to == s.section
+            let count = if to.kind().is_empty() || to == .Sql { 0 } else { infuse.at(s.data, to.kind()).len() }
+            // What you make, then what happened.
+            if to == .Tests { v.spacer("gap", .Fill, .Fixed(12.0)) }
+            row(mut v, to.title(), on, Msg.Go(to)) { mut v =>
+                v.row("in", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                    icon(mut v, "i", to.icon(), 12.0, if on { ink() } else { rgb(FAINT) })
+                    line(mut v, "t", to.title(), 13.0, ui.FACE_MEDIUM, if on { ink() } else { muted() })
+                    if count > 0 { say(mut v, "n", "$count", 11.0, ui.FACE_REGULAR, rgb(FAINT)) }
+                }
+            }
+        }
+        v.space()
+        row(mut v, "env", false, Msg.Go(.Environments)) { mut v =>
+            say(mut v, "e", "Active environment", 11.0, ui.FACE_REGULAR, rgb(FAINT))
+            line(mut v, "en", infuse.text_at(s.data, "active", ""), 12.0, ui.FACE_MEDIUM, muted())
+        }
+        row(mut v, "url", false, Msg.Copy(1)) { mut v =>
+            v.describe_click_label("Copy the address of the mocks")
+            v.row("top", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                line(mut v, "m", if s.copied == 1 { "Copied" } else { "Mocks are served at" }, 11.0, ui.FACE_REGULAR, if s.copied == 1 { rgb(GREEN) } else { rgb(FAINT) })
+                icon(mut v, "c", if s.copied == 1 { "checkmark" } else { "doc.on.doc" }, 9.0, if s.copied == 1 { rgb(GREEN) } else { rgb(FAINT) })
+            }
+            line(mut v, "mu", s.mock_url, 12.0, ui.FACE_MEDIUM, muted())
+        }
+    }
+}
+
+/// A method in its color, and the address after it.
+priv fn call_line(mut v: ui.View<Msg>, method: str, rest: str) {
+    v.row("a", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        say(mut v, "m", method, 10.0, ui.FACE_SEMIBOLD, method_color(method))
+        line(mut v, "u", rest, 11.0, ui.FACE_REGULAR, rgb(FAINT))
+    }
+}
+
+fn item_row(mut v: ui.View<Msg>, s: State, x: std.json.Value) {
+    let name = infuse.text_at(x, "name", "")
+    let b = infuse.at(x, "body")
+    let on = !s.form.is_empty() && s.form[0].name == name
+    let draft = s.draft(s.section, name)
+    row(mut v, name, on, Msg.Open { name: name.clone() }) { mut v =>
+        v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            line(mut v, "n", name, 13.0, ui.FACE_MEDIUM, ink())
+            if s.section == .Environments && infuse.text_at(s.data, "active", "") == name { pill(mut v, "on", "Active", .Green, "") }
+            if draft { icon(mut v, "d", "circle.fill", 6.0, rgb(AMBER)); v.describe_label("Unsaved") }
+        }
+        match s.section {
+            .Requests => call_line(mut v, std.text.ascii_upper_str(infuse.text_at(b, "method", "GET")), infuse.text_at(b, "url", ""))
+            .Mocks => call_line(mut v, std.text.ascii_upper_str(infuse.text_at(b, "method", "ANY")), "${infuse.text_at(b, "path", "")} → ${infuse.num_at(infuse.at(b, "response"), "status", 200)}")
+            .Environments => { let n = b.len(); line(mut v, "a", if n == 1 { "1 variable" } else { "$n variables" }, 11.0, ui.FACE_REGULAR, rgb(FAINT)) }
+            _ => line(mut v, "a", place(b), 11.0, ui.FACE_REGULAR, if is_local(b) { rgb(FAINT) } else { rgb(AMBER) })
+        }
+    }
+}
+
+fn newest(s: State) -> str {
+    let out = ""
+    for key in ["runs", "calls", "history"] {
+        for e in s.list(key) { let at = wall(infuse.text_at(e, "at", ""), s.zone); if at > out { out = at }; break }
+    }
+    if out.len() >= 10 { out[0..10].clone() } else { out }
+}
+
+fn event_row(mut v: ui.View<Msg>, s: State, e: std.json.Value, today: str) {
+    let id = infuse.num_at(e, "id", 0)
+    let kind = infuse.text_at(e, "kind", "")
+    let a = infuse.text_at(e, "a", "")
+    let b = infuse.text_at(e, "b", "")
+    let c = infuse.text_at(e, "c", "")
+    let error = infuse.text_at(e, "error", "")
+    let at = clock(wall(infuse.text_at(e, "at", ""), s.zone), today)
+    let (title, under, mark, tone): (str, str, str, Tone) = match kind {
+        "run" => (a.clone(), "$at  ${infuse.text_at(e, "d", "0")} ms${if b.is_empty() { "" } else { "  step $b only" }}", if c == "1" { "Passed" } else { "Failed" }, if c == "1" { .Green } else { .Red })
+        "sql" => (a.clone(), "$at  $b", if !error.is_empty() { "Error" } else { "SQL" }, if !error.is_empty() { .Red } else { .Blue })
+        _ => (b, if kind == "call" { "$at  ${infuse.text_at(e, "d", "no mock matched")}" } else { at }, if c.is_empty() { "Error" } else { c.clone() }
+            if c.is_empty() { .Red } else { status_tone(std.num.parse_u64(c) ?? 0) })
+    }
+    row(mut v, "e$id", s.event == id, Msg.Event { kind: kind.clone(), id }) { mut v =>
+        v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if kind != "run" && kind != "sql" { say(mut v, "me", a, 10.0, ui.FACE_SEMIBOLD, method_color(a)) }
+            line(mut v, "n", title, 12.0, ui.FACE_MEDIUM, ink())
+            say(mut v, "m", mark, 11.0, ui.FACE_MEDIUM, tone.color())
+        }
+        line(mut v, "a", under, 11.0, ui.FACE_REGULAR, rgb(FAINT))
+    }
+}
+
+priv fn column(mut v: ui.View<Msg>, s: State) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 10.0, right: 6.0, bottom: 0.0 } })
+    v.col("list", ui.Box { w: .Fixed(272.0), h: .Fill, gap: 8.0, style: st }) { mut v =>
+        let head = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+        v.row("head", ui.Box { h: .Fixed(CTL), align: .Center, style: head }) { mut v =>
+            line(mut v, "t", s.section.title(), 14.0, ui.FACE_SEMIBOLD, ink())
+            if s.section == .Calls && !s.list("calls").is_empty() { button(mut v, "clear", "Clear", Press { kind: .Ghost }, Msg.Ask(.ClearCalls)) }
+            if !s.section.kind().is_empty() && s.section != .Sql { button(mut v, "new", "New", Press { icon: "plus" }, Msg.New) }
+        }
+        v.stack("find", ui.Box { h: .Fixed(CTL) }) { mut v =>
+            input(mut v, "in", "Filter this list", "Filter", s.search, 12.0, 30.0, 34.0) { move change => Msg.Search(move change) }
+            let ends = v.style(ui.Style { pad: ui.Insets { left: 9.0, top: 0.0, right: 3.0, bottom: 0.0 }, blocks_input: false })
+            v.row("ends", ui.Box { style: ends, h: .Fill, align: .Center }) { mut v =>
+                icon(mut v, "i", "magnifyingglass", 11.0, rgb(FAINT))
+                v.space()
+                if s.search.value.is_empty() { say(mut v, "k", "⌘F  ", 11.0, ui.FACE_REGULAR, rgb(FAINT)) } else { icon_button(mut v, "x", "xmark", "Clear the filter", rgb(FAINT), false, Msg.Unsearch) }
+            }
+        }
+        if s.section == .History { segs(mut v, "filter", ["All", "Requests", "SQL"], s.filter) { n => Msg.Filter(n) } }
+        if s.section == .Tests { segs(mut v, "side", ["Tests", "Runs"], s.side) { n => Msg.Side(n) } }
+        let today = newest(s)
+        v.scroll("rows.${s.section.title()}.${if s.section == .Tests { s.side } else { 0 }}", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            let shown: u64 = 0
+            let all: u64 = 0
+            match s.section {
+                .Tests => {
+                    if s.side == 0 {
+                        let (n, m) = test_rows(mut v, s)
+                        shown = n
+                        all = m
+                        if all == 0 { hint(mut v, "No tests yet. Ask your agent to verify a change with Infuse.") }
+                    } else {
+                        for e in s.list("runs") { all += 1; if s.finds(infuse.text_at(e, "a", "")) { shown += 1; event_row(mut v, s, e, today) } }
+                        if all == 0 { hint(mut v, "Runs show up here, whoever starts them.") }
+                    }
+                }
+                .Docs => {
+                    let (n, m) = doc_rows(mut v, s)
+                    shown = n
+                    all = m
+                    if all == 0 { hint(mut v, "No pages yet. Your agent writes them, or open a feature under Tests and choose Write a page.") }
+                }
+                .Calls | .History => {
+                    for e in s.list(if s.section == .Calls { "calls" } else { "history" }) {
+                        let sql = infuse.text_at(e, "kind", "") == "sql"
+                        if s.section == .History && ((s.filter == 1 && sql) || (s.filter == 2 && !sql)) { continue }
+                        all += 1
+                        if !s.finds("${infuse.text_at(e, "a", "")} ${infuse.text_at(e, "b", "")} ${infuse.text_at(e, "c", "")} ${infuse.text_at(e, "d", "")}") { continue }
+                        shown += 1
+                        event_row(mut v, s, e, today)
+                    }
+                    if all == 0 { hint(mut v, if s.section == .Calls { "No calls yet. Point your API at ${s.mock_url}." } else { "Nothing yet. Requests and SQL from you and your agent are listed here." }) }
+                }
+                _ => {
+                    if !s.form.is_empty() && s.form[0].name.is_empty() {
+                        row(mut v, "new item", true, Msg.New) { mut v => line(mut v, "n", "New ${s.section.kind()}", 13.0, ui.FACE_MEDIUM, ink()) }
+                    }
+                    for x in s.list(if s.section == .Sql { "connection" } else { s.section.kind() }) {
+                        all += 1
+                        let b = infuse.at(x, "body")
+                        if !s.finds("${infuse.text_at(x, "name", "")} ${infuse.text_at(b, "method", "")} ${infuse.text_at(b, "url", infuse.text_at(b, "path", infuse.text_at(b, "host", "")))}") { continue }
+                        shown += 1
+                        item_row(mut v, s, x)
+                    }
+                    if all == 0 && s.ready { hint(mut v, if s.section == .Sql { "Add a connection first, under Connections." } else { "Nothing here yet." }) }
+                }
+            }
+            if shown == 0 && !s.search.value.is_empty() { hint(mut v, "Nothing matches '${s.search.value}'.") }
+            v.spacer("end", .Fill, .Fixed(12.0))
+        }
+    }
+}
+
+fn heading(mut v: ui.View<Msg>, text: str) { line(mut v, "t", text, 17.0, ui.FACE_SEMIBOLD, ink()) }
+
+/// The editor's title line: what is open, and what can be done with it. Something new is named here.
+priv fn title(mut v: ui.View<Msg>, s: State, f: Form) {
+    let busy = f.wait != 0
+    v.row("title", ui.Box { h: .Fixed(CTL), gap: 8.0, align: .Center }) { mut v =>
+        if f.name.is_empty() {
+            input(mut v, "name", "Name", "Name this ${f.section.kind()}", f.fields[0], 14.0, 10.0, 10.0) { move change => Msg.Field { ix: 0, change: move change } }
+        } else { heading(mut v, f.name) }
+        if f.touched { icon(mut v, "dot", "circle.fill", 6.0, rgb(AMBER)); say(mut v, "dirty", "Unsaved", 12.0, ui.FACE_REGULAR, rgb(AMBER)) }
+        if f.section == .Sql && s.saved("connection", f.name) is .Some(c) { place_pill(mut v, c); say(mut v, "u", "as ${infuse.text_at(c, "user", "?")}", 12.0, ui.FACE_REGULAR, rgb(FAINT)) }
+        if f.section == .Connections && s.saved("connection", f.name) is .Some(c) { place_pill(mut v, c) }
+        if f.section == .Environments && !f.name.is_empty() {
+            if infuse.text_at(s.data, "active", "") == f.name { pill(mut v, "live", "Active", .Green, "checkmark") } else { button(mut v, "use", "Use this environment", Press {}, Msg.Activate) }
+        }
+        if !f.name.is_empty() && f.section != .Sql {
+            if f.section != .Connections && f.section != .Environments { icon_button(mut v, "copy", "plus.square.on.square", "Duplicate", muted(), false, Msg.Copy2) }
+            icon_button(mut v, "delete", "trash", "Delete", muted(), false, Msg.Ask(.Remove))
+        }
+        let done = f.note == "Saved"
+        button(mut v, "save", if done { "Saved" } else { "Save" }, Press { icon: if done { "checkmark" } else { "" }, off: busy }, Msg.Save)
+    }
+}
+
+priv fn messages(mut v: ui.View<Msg>, s: State, f: Form) {
+    if f.touched && s.stale(f) && f.wait == 0 {
+        let gone = s.gone(f)
+        alert(mut v, "stale", .Amber, if gone { "Deleted while you were editing" } else { "Changed while you were editing" }
+            if gone { "Saving puts it back." } else { "Saving replaces the other change." }, if gone { "Discard mine" } else { "Load the other version" }, Msg.Theirs)
+    }
+    if !f.error.is_empty() { alert(mut v, "error", .Red, "That did not work", f.error, "", Msg.Hush) }
+    if !f.note.is_empty() && f.note != "Saved" { alert(mut v, "note", .Amber, "", f.note, "", Msg.Hush) }
+}
+
+fn output(mut v: ui.View<Msg>, s: State, f: Form, label: str, hint: str) {
+    code(mut v, "out", label, hint, f.view, s.cw, .Fill) { move event => Msg.Read { event: move event } }
+}
+
+/// Copies the text box below it.
+priv fn copier(mut v: ui.View<Msg>, s: State) {
+    if s.only.is_empty() { icon_button(mut v, "copy", if s.copied == 2 { "checkmark" } else { "doc.on.doc" }, if s.copied == 2 { "Copied" } else { "Copy" }, if s.copied == 2 { rgb(GREEN) } else { muted() }, false, Msg.Copy(2)) }
+}
+
+priv fn counted(name: str, c: Code) -> str {
+    let n: u64 = 0
+    let text = c.text()
+    for l in text.split("\n") { if !l.trim().is_empty() { n += 1 } }
+    if n == 0 { name.clone() } else { "$name $n" }
+}
+
+/// The answer's status and time. `f.out` is a response.
+fn answer_marks(mut v: ui.View<Msg>, f: Form) {
+    let n = infuse.num_at(f.out, "status", 0)
+    if n > 0 {
+        pill(mut v, "s", "$n", status_tone(n), "")
+        say(mut v, "ms", "${infuse.num_at(f.out, "duration_ms", 0)} ms", 12.0, ui.FACE_REGULAR, rgb(FAINT))
+    } else if !f.out.is_null() { line(mut v, "e", infuse.text_at(f.out, "error", "No answer"), 12.0, ui.FACE_REGULAR, rgb(RED)) }
+}
+
+priv fn request(mut v: ui.View<Msg>, s: State, f: Form) {
+    let busy = f.wait != 0
+    v.row("line", ui.Box { h: .Fixed(CTL), gap: 8.0 }) { mut v =>
+        address(mut v, s, f, METHODS, "URL", "http://localhost:8080/orders")
+        button(mut v, "send", "Send", Press { kind: .Main, keys: "⌘↵", busy }, Msg.Go2)
+    }
+    v.row("parts", ui.Box { h: .Fixed(CTL), gap: 8.0 }) { mut v =>
+        segs(mut v, "part", ["Body", counted("Headers", f.codes[1]), counted("Query", f.codes[0]), "Options"], f.part) { n => Msg.Part(n) }
+        v.space()
+        if f.part == 0 { segs(mut v, "kind", BODIES, f.picks[1]) { n => Msg.Pick { ix: 1, n } } }
+    }
+    match f.part {
+        1 => area(mut v, s, f, 1, "Headers", "Authorization: Bearer {{token}}", .Fill)
+        2 => area(mut v, s, f, 0, "Query", "page = 2", .Fill)
+        3 => v.col("options", ui.Box { h: .Fill }) { mut v => entry(mut v, f, 2, "Timeout in ms", "30000", .Fixed(160.0)) }
+        _ => if f.picks[1] == 0 { waiting_room(mut v, false, "doc", "This request has no body.") } else { area(mut v, s, f, 2, "Body", if f.picks[1] == 2 { "name = value" } else { "" }, .Fill) }
+    }
+    v.row("bar", ui.Box { h: .Fixed(CTL), gap: 10.0, align: .Center }) { mut v =>
+        say(mut v, "r", "Response", 13.0, ui.FACE_SEMIBOLD, ink())
+        answer_marks(mut v, f)
+        v.space()
+        if !f.out.is_null() { copier(mut v, s); segs(mut v, "tab", ["Body", "Headers"], f.tab) { n => Msg.Tab(n) } }
+    }
+    if f.out.is_null() || busy { waiting_room(mut v, busy, "paperplane", "Press Send to see the answer here.") } else { output(mut v, s, f, "Response", "This response has no body.") }
+}
+
+fn runs_on(mut v: ui.View<Msg>, s: State, f: Form) {
+    let c = s.saved("connection", f.name) ?? return
+    v.row("where", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+        place_pill(mut v, c)
+        say(mut v, "u", "as ${infuse.text_at(c, "user", "?")}", 12.0, ui.FACE_REGULAR, rgb(FAINT))
+    }
+}
+
+fn result_marks(mut v: ui.View<Msg>, f: Form) {
+    if f.out.is_null() { return }
+    let n = infuse.num_at(f.out, "row_count", 0)
+    pill(mut v, "n", "$n ${if n == 1 { "row" } else { "rows" }}", .Blue, "")
+    if infuse.bool_at(f.out, "truncated", false) { pill(mut v, "cut", "First 500 shown", .Amber, "") }
+    say(mut v, "s", "${infuse.text_at(f.out, "command", "")}   ${infuse.num_at(f.out, "duration_ms", 0)} ms", 12.0, ui.FACE_REGULAR, rgb(FAINT))
+}
+
+priv fn sql_editor(mut v: ui.View<Msg>, s: State, f: Form) {
+    let busy = f.wait != 0
+    area(mut v, s, f, 0, "SQL", "select * from orders limit 20", .Fill)
+    v.row("line", ui.Box { h: .Fixed(CAPTION + CTL), gap: 8.0, align: .End }) { mut v =>
+        entry(mut v, f, 0, "Parameters for $$1, $$2 as a JSON list", "[42, \"paid\"]", .Fill)
+        button(mut v, "tables", "Show tables", Press { icon: "tablecells", off: busy }, Msg.Tables)
+        button(mut v, "run", "Run", Press { kind: .Main, keys: "⌘↵", busy }, Msg.Go2)
+    }
+    v.row("bar", ui.Box { h: .Fixed(28.0), gap: 10.0, align: .Center }) { mut v =>
+        say(mut v, "r", "Result", 13.0, ui.FACE_SEMIBOLD, ink())
+        result_marks(mut v, f)
+        v.space()
+        if !f.out.is_null() { copier(mut v, s) }
+    }
+    if f.out.is_null() || busy { waiting_room(mut v, busy, "tablecells", "Press Run to see rows here.") } else { output(mut v, s, f, "Result", "Done. No rows came back.") }
+}
+
+/// Heights of a mock's small boxes, names included.
+const WHEN_H: f32 = 100.0
+const SENT_H: f32 = 84.0
+
+fn mock(mut v: ui.View<Msg>, s: State, f: Form) {
+    address(mut v, s, f, MOCK_METHODS, "Path, such as /orders/{id} or /files/*", "/orders/{id} or /files/*")
+    v.row("match", ui.Box { h: .Fixed(WHEN_H), gap: 10.0 }) { mut v =>
+        box(mut v, s, f, 0, "Only when these headers match", "X-Tenant: acme", .Fill)
+        box(mut v, s, f, 1, "Only when these body values match", "items[0].sku = A-1", .Fill)
+    }
+    v.row("answer", ui.Box { h: .Fixed(CAPTION + CTL), gap: 10.0 }) { mut v =>
+        entry(mut v, f, 2, "Response status", "200", .Fixed(120.0))
+        entry(mut v, f, 3, "Delay in ms", "0", .Fixed(110.0))
+        choice(mut v, f, 1, "Response body", ["JSON", "Text"])
+    }
+    box(mut v, s, f, 2, "Response headers", "Location: /orders/42", .Fixed(SENT_H))
+    box(mut v, s, f, 3, "Response body. {{request.path.id}} and {{request.body.x}} come from the call.", "", .Fill)
+}
+
+priv fn connection(mut v: ui.View<Msg>, s: State, f: Form) {
+    v.col("form", ui.Box { w: .Fixed(540.0), gap: GAP }) { mut v =>
+        v.row("a", ui.Box { h: .Fixed(CAPTION + CTL), gap: 10.0 }) { mut v => entry(mut v, f, 1, "Host", "localhost", .Fill); entry(mut v, f, 2, "Port", "5432", .Fixed(100.0)) }
+        v.row("b", ui.Box { h: .Fixed(CAPTION + CTL), gap: 10.0 }) { mut v => entry(mut v, f, 3, "User", "", .Fill); entry(mut v, f, 4, "Database", "", .Fill) }
+        box(mut v, s, f, 0, if f.name.is_empty() { "Password" } else { "New password, or leave empty to keep the saved one" }, "", .Fixed(CAPTION + CTL))
+        choice(mut v, f, 0, "Encryption (TLS)", ["Off", "If available", "Always, and verified"])
+        alert(mut v, "about", .Plain, "", "The password goes to the Mac Keychain. Your agent has full read and write access to every connection saved here.", "", Msg.Hush)
+    }
+}
+
+priv fn environment(mut v: ui.View<Msg>, s: State, f: Form) {
+    box(mut v, s, f, 0, "Variables, one per line. Use them as {{name}}.", "base_url = http://localhost:8080", .Fill)
+    caption(mut v, "Secret variables. Their values stay in the Mac Keychain and are never shown.")
+    let prefix = "${f.name}/"
+    if s.asking && s.secrets.is_empty() { hint(mut v, "Waiting for the Keychain. macOS may be asking for your permission.") }
+    let kept: Vec<str> = []
+    for id in s.secrets { if !f.name.is_empty() && id.starts_with(prefix) { kept.push(id[prefix.len()..].clone()) } }
+    if !kept.is_empty() {
+        let st = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(LINED)), radius: 10.0, pad: ui.Insets { left: 12.0, top: 3.0, right: 4.0, bottom: 3.0 } })
+        v.scroll("kept", ui.Box { style: st, h: .Fixed(std.num.min(kept.len(), 4).to_f32() * 32.0 + 8.0), gap: 2.0 }) { mut v =>
+            for name in kept {
+                v.row("s.$name", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+                    icon(mut v, "i", "key", 11.0, rgb(FAINT))
+                    line(mut v, "n", name, 12.0, ui.FACE_MONO, ink())
+                    icon_button(mut v, "x", "xmark", "Forget $name", muted(), f.wait != 0, Msg.Forget { name: name.clone() })
+                }
+            }
+        }
+    }
+    v.row("add", ui.Box { h: .Fixed(CAPTION + CTL), gap: 10.0 }) { mut v =>
+        entry(mut v, f, 1, "Add or replace a secret: name", "api_key", .Fixed(240.0))
+        box(mut v, s, f, 1, "Value", "", .Fill)
+    }
+}
+
+priv fn editor(mut v: ui.View<Msg>, s: State, f: Form) {
+    title(mut v, s, f)
+    messages(mut v, s, f)
+    match f.section {
+        .Requests => request(mut v, s, f)
+        .Sql => sql_editor(mut v, s, f)
+        .Mocks => mock(mut v, s, f)
+        .Connections => connection(mut v, s, f)
+        _ => environment(mut v, s, f)
+    }
+}
+
+priv fn reader(mut v: ui.View<Msg>, s: State, hint: str) {
+    code(mut v, "detail", "Details", hint, s.view, s.cw, .Fill) { move event => Msg.Read { event: move event } }
+}
+
+priv fn event_view(mut v: ui.View<Msg>, s: State) {
+    let d = s.detail
+    let sql = !infuse.at(d, "sql").is_null()
+    let call = s.section == .Calls
+    let n = infuse.num_at(d, "status", 0)
+    v.row("title", ui.Box { h: .Fixed(CTL), gap: 10.0, align: .Center }) { mut v =>
+        let m = infuse.text_at(d, "method", "")
+        if !sql { say(mut v, "m", m, 13.0, ui.FACE_SEMIBOLD, method_color(m)) }
+        line(mut v, "t", if sql { "SQL on ${infuse.text_at(d, "connection", "")}" } else { infuse.text_at(d, "url", infuse.text_at(d, "path", "")) }, 15.0, ui.FACE_SEMIBOLD, ink())
+        if n > 0 { pill(mut v, "s", "$n", status_tone(n), "") }
+        copier(mut v, s)
+        if !call { button(mut v, "again", if sql { "Open in SQL" } else { "Open as a request" }, Press {}, Msg.Reuse) }
+    }
+    v.row("about", ui.Box { h: .Fixed(18.0), gap: 12.0, align: .Center }) { mut v =>
+        say(mut v, "when", wall(infuse.text_at(d, "at", ""), s.zone), 12.0, ui.FACE_REGULAR, rgb(FAINT))
+        if call {
+            let lost = infuse.at(d, "mock").is_null()
+            line(mut v, "mock", if lost { "No mock matched, so the answer was 404." } else { "Answered by '${infuse.text_at(d, "mock", "")}'" }, 12.0, ui.FACE_REGULAR, if lost { rgb(AMBER) } else { rgb(FAINT) })
+        }
+    }
+    reader(mut v, s, "")
+}
+
+/// What to do in a section where nothing is open.
+priv fn nothing_open(mut v: ui.View<Msg>, s: State) {
+    let icon = s.section.icon()
+    let some = !s.section.kind().is_empty() && s.section != .Sql && !s.list(s.section.kind()).is_empty()
+    match s.section {
+        .Sql => if s.ready && s.list("connection").is_empty() { empty(mut v, icon, "No database yet", "SQL runs on a saved connection.", "Add a connection", Msg.Go(.Connections)) } else { empty(mut v, icon, "Choose a connection", "Its SQL and results open here.", "", Msg.Hush) }
+        .Tests => empty(mut v, icon, "Choose a test", "Your agent writes the tests. You can run and file them here.", "", Msg.Hush)
+        .Docs => empty(mut v, icon, "Choose a page", "Pages show real requests, rows and checks.", "", Msg.Hush)
+        .Calls => empty(mut v, icon, "Choose a call", "Every call to your mocks is kept here.", "", Msg.Hush)
+        .History => empty(mut v, icon, "Choose an entry", "Everything you and your agent sent, newest first.", "", Msg.Hush)
+        .Requests => empty(mut v, icon, if some { "Choose a request" } else { "Send your first request" }, "You and your agent share the saved ones.", "New request", Msg.New)
+        .Mocks => empty(mut v, icon, if some { "Choose a mock" } else { "Make your first mock" }, "Mocks answer at ${s.mock_url}.", "New mock", Msg.New)
+        .Connections => empty(mut v, icon, if some { "Choose a connection" } else { "Connect a Postgres database" }, "Passwords stay in the Mac Keychain.", "New connection", Msg.New)
+        .Environments => empty(mut v, icon, if some { "Choose an environment" } else { "Make your first environment" }, "Variables and secrets for requests, mocks and tests.", "New environment", Msg.New)
+    }
+}
+
+priv fn page(mut v: ui.View<Msg>, s: State) {
+    let around = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 8.0, right: 8.0, bottom: 8.0 } })
+    v.col("around", ui.Box { h: .Fill, style: around }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(0x232326)), radius: 14.0, pad: ui.Insets.xy(16.0, 14.0) })
+        v.col("page", ui.Box { h: .Fill, gap: GAP, style: st }) { mut v =>
+            if !s.notice.is_empty() { alert(mut v, "notice", .Red, "", s.notice, "Dismiss", Msg.Hush) }
+            if !s.form.is_empty() { editor(mut v, s, s.form[0]) }
+            else if s.section == .Tests && s.on_feature { let w = page_w(v); feature_page(mut v, s, w) }
+            else if s.section == .Tests && !s.chosen.is_empty() { let w = page_w(v); book(mut v, s, w) }
+            else if s.section == .Docs && !s.chosen.is_empty() { let w = page_w(v); doc_page(mut v, s, w) }
+            else if !s.detail.is_null() { event_view(mut v, s) }
+            else if s.event != 0 { v.col("load", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "spin", 18.0, muted()) } }
+            else { nothing_open(mut v, s) }
+        }
+    }
+}
+
+priv fn question(mut v: ui.View<Msg>, s: State) {
+    let (title, text, yes): (str, str, str) = match s.ask {
+        .Remove => {
+            let name = if s.form.is_empty() { s.chosen.clone() } else { s.form[0].name.clone() }
+            (if s.section == .Docs { "Remove '$name'?" } else { "Delete '$name'?" }, match s.section {
+                .Connections => "Its password leaves the Keychain too. The database itself is not touched. This cannot be undone."
+                .Environments => "Its variables and secrets go with it. This cannot be undone."
+                .Tests => "Its past runs stay in the list of runs. This cannot be undone."
+                .Docs => "Only this list forgets the page. The file stays in your docs folder."
+                _ => "Tests that use it will fail. This cannot be undone."
+            }, if s.section == .Docs { "Remove" } else { "Delete" })
+        }
+        .Quit => {
+            let names = ""
+            for n in s.unsaved() { if !names.is_empty() { names.push(", ") }; names.push(n) }
+            ("Close without saving?", "Unsaved changes will be lost: $names. Closing also stops the mocks and your agent's tools.", "Close")
+        }
+        .Place => ("Move '${s.chosen}'", "Tests of one feature run and are reported together. Leave both empty to take it out.", "Move")
+        .ClearCalls => ("Clear the call log?", "Your agent reads this log too. The mocks stay.", "Clear")
+        .Nothing => ("", "", "")
+    }
+    if s.ask == .Nothing { return }
+    dialog(mut v, title) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(muted()), pad: ui.Insets.zero() })
+        v.text_box("text", text, .Fill, .Hug, st)
+        if s.ask == .Place {
+            v.key(.Enter, ui.Mods {}, Msg.Yes)
+            v.key(.Enter, ui.Mods { cmd: true }, Msg.Yes)
+            let names = ["Project", "Feature"]
+            for i in 0..2u64 {
+                v.col("place$i", ui.Box { h: .Fixed(CAPTION + CTL), gap: 4.0 }) { mut v =>
+                    caption(mut v, names[i])
+                    input(mut v, "in", names[i], if i == 0 { "shop" } else { "Order checkout" }, s.place[i], 13.0, 10.0, 10.0) { move change => Msg.Place { ix: i, change: move change } }
+                }
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed(6.0))
+        v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            v.space()
+            button(mut v, "no", "Cancel", Press {}, Msg.Ask(.Nothing))
+            button(mut v, "yes", yes, Press { kind: if s.ask == .Place { .Main } else { .Danger } }, Msg.Yes)
+        }
+    }
+}
+
+fn draw(_id: Win, s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(if s.only.is_empty() { BG } else { CARD })) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if s.only.is_empty() {
+            v.row("app", ui.Box { h: .Fill }) { mut v =>
+                sidebar(mut v, s)
+                column(mut v, s)
+                page(mut v, s)
+            }
+        } else { panel(mut v, s) }
+        question(mut v, s)
+    }
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 's' }, cmd, Msg.Save)
+    v.key(.Enter, cmd, Msg.Go2)
+    if s.menu { v.key(.Escape, ui.Mods {}, Msg.Menu) }
+    v.key(.Char { ch: 'n' }, cmd, Msg.New)
+    v.key(.Char { ch: 'f' }, cmd, Msg.Find)
+    for i in 0..SECTIONS.len() { v.key(.Char { ch: '1' + i.to_u32() }, cmd, Msg.Go(SECTIONS[i])) }
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "Infuse", ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.Size { w: s.w, h: s.h }, min: if s.only.is_empty() { .Some(ui.Size { w: 1040.0, h: 640.0 }) } else { .None }, close: .Ask
+    }, capacity: 4096 })
+    sh.on_close(Msg.Close)
+    sh.on_quit(Msg.Close)
+}

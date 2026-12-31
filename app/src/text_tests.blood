@@ -1,0 +1,21 @@
+namespace infuse.app
+
+priv fn j(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+test "lines keep every value and its type" {
+    for raw in [r#"{"a":"x y","n":2,"zip":"01234","code":"42","on":true,"none":null}"#, r#"{"url":"http://h/?a=b","empty":"","pad":" x ","two":"a\nb"}"#, r#"{"list":[1,"2"],"o":{"k":"v"}}"#, r#"{"odd = name":"x"}"#, r#"{}"#] {
+        assert from_lines(to_lines(j(raw), " = "), " = ")? == j(raw)
+    }
+    assert to_lines(j(r#"{"qty":2,"zip":"042"}"#), " = ") == "qty = 2\nzip = 042"
+    assert from_lines("Authorization: Bearer a:b\n\nX-Id: 7", ": ")? == j(r#"{"Authorization":"Bearer a:b","X-Id":7}"#)
+}
+
+test "a line without a separator or a name is explained" {
+    assert (try from_lines("oops", " = ")) is .Err(_)
+    assert (try from_lines("= 1", " = ")) is .Err(_)
+}
+
+test "query results line up" {
+    let r = j(r#"{"columns":["n","label"],"rows":[{"n":1,"label":"é"},{"n":20,"label":null}]}"#)
+    assert table(r) == "n   label\n--  -----\n1   é\n20  NULL"
+}

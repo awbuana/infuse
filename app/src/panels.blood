@@ -1,0 +1,234 @@
+/// The panels a screenshot can show on their own, laid out to fit their content.
+namespace infuse.app
+
+/// Longer text is cut in a picture.
+const MOST: u64 = 60
+/// Longer lines are broken in a picture.
+const WIDEST: u64 = 170
+
+/// How much of `text` fits a picture: long lines broken, then as many lines as there is room for.
+fn fit(text: str, most: u64) -> (str, bool) {
+    let out = ""
+    let n: u64 = 0
+    for raw in text.split("\n") {
+        let rest: str = raw.clone()
+        while true {
+            if n == most { return ("$out\n...", true) }
+            if n > 0 { out.push("\n") }
+            n += 1
+            let cut = nth(rest, WIDEST)
+            out.push(rest[0..cut])
+            if cut == rest.len() { break }
+            rest = rest[cut..].clone()
+        }
+    }
+    (out, false)
+}
+
+priv fn nth(s: str, chars: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..chars { if at >= s.len() { return s.len() }; at = after(s, at) }
+    at
+}
+
+priv fn tall(c: Code) -> f32 { c.starts.len().to_f32() * LINE + INSET * 2.0 + 2.0 }
+
+priv fn widest(c: Code) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.starts.len() { n = std.num.max(n, std.text.char_count(c.doc.text()[c.starts[i]..c.end_of(i)])) }
+    n
+}
+
+/// The state of a window that shows only `scene`, which is already masked.
+fn State.of_scene(scene: std.json.Value, zone: i64) -> State {
+    let s = State.new("")
+    s.zone = zone
+    s.ready = true
+    s.data = infuse.at(scene, "data")
+    s.mock_url = infuse.text_at(scene, "mock_url", "")
+    s.only = infuse.text_at(scene, "panel", "window")
+    let name = infuse.text_at(scene, "name", "")
+    let body = infuse.at(scene, "body")
+    match s.only {
+        "request" => { s.section = .Requests; s.form = [Form.of(.Requests, name, bare(body))] }
+        "response" => { s.section = .Requests; s.form = [Form.of(.Requests, "", bare(body))]; s.form[0].out = infuse.at(scene, "out"); s.form[0].show() }
+        "db" => { s.section = .Sql; s.form = [Form.of(.Sql, name, body)]; s.form[0].out = infuse.at(scene, "out"); s.form[0].show() }
+        "mocks" => { s.section = .Mocks; if !name.is_empty() { s.form = [Form.of(.Mocks, name, bare(body))] } }
+        "run" => { s.section = .Tests; s.detail = body; s.step = infuse.num_at(scene, "step", 0); s.show_detail(); s.pinned = true; s.fill() }
+        _ => s.as_window(scene)
+    }
+    if s.only == "window" { s.only = "" } else { s.trim_to_fit() }
+    s
+}
+
+/// The whole window with the same things open as `outline` found.
+priv fn State.as_window(mut s: State, scene: std.json.Value) {
+    let title = infuse.text_at(scene, "section", "")
+    for x in SECTIONS { if x.title() == title { s.section = x } }
+    for n in infuse.items(infuse.at(scene, "secrets")) { s.secrets.push(infuse.display(n)) }
+    let name = infuse.text_at(scene, "name", "")
+    let here = s.section
+    if !name.is_empty() && !here.kind().is_empty() { s.open(here, name) }
+    for f in mut s.form { f.tab = infuse.num_at(scene, "tab", 0); f.part = infuse.num_at(scene, "part", f.part); f.out = infuse.at(scene, "out"); if !f.out.is_null() { f.show() } }
+    s.filter = infuse.num_at(scene, "filter", 0)
+    if here == .Tests { s.side = infuse.num_at(scene, "side", 0); if !name.is_empty() { s.open_test(name) }; if infuse.bool_at(scene, "on_feature", false) { s.update(Msg.Feature { project: infuse.text_at(scene, "project", ""), feature: infuse.text_at(scene, "feature", "") }) } }
+    let body = infuse.at(scene, "body")
+    if !body.is_null() { s.event = infuse.num_at(scene, "id", 0); s.detail = body; s.show_detail() }
+    if here == .Docs { s.chosen = name; s.detail = infuse.at(scene, "doc"); s.fill() }
+    // A picture sends nothing out.
+    s.jobs = []
+}
+
+/// What is open, for a picture of the window. Unsaved text stays out, and with it the answer it got.
+fn State.outline(s: State) -> std.json.Value {
+    let o = std.json.object()
+    o.push("section", infuse.jstr(s.section.title()))
+    o.push("filter", infuse.jnum(s.filter))
+    if s.section == .Docs { o.push("name", infuse.jstr(s.chosen)) }
+    if s.section == .Tests {
+        o.push("name", infuse.jstr(s.chosen))
+        o.push("side", infuse.jnum(s.side))
+        o.push("on_feature", infuse.jbool(s.on_feature))
+        o.push("project", infuse.jstr(s.project))
+        o.push("feature", infuse.jstr(s.feature))
+    }
+    for f in s.form {
+        o.push("name", infuse.jstr(f.name))
+        o.push("tab", infuse.jnum(f.tab))
+        o.push("part", infuse.jnum(f.part))
+        if !f.touched { o.push("out", f.out.clone()) }
+    }
+    if s.form.is_empty() && s.event > 0 && !s.detail.is_null() {
+        let sql = !infuse.at(s.detail, "sql").is_null()
+        o.push("id", infuse.jnum(s.event))
+        o.push("kind", infuse.jstr(if s.section == .Tests { "run" } else if s.section == .Calls { "call" } else if sql { "sql" } else { "request" }))
+    }
+    o.finish()
+}
+
+/// Cuts text to what a picture can hold and sizes the picture to the text.
+priv fn State.trim_to_fit(mut s: State) {
+    let chars: u64 = 90
+    for f in mut s.form {
+        for c in mut f.codes {
+            let (text, cut) = fit(c.text(), MOST)
+            c = Code.new(text)
+            if cut { s.cut = true }
+            chars = std.num.max(chars, widest(c))
+        }
+        let (text, cut) = fit(f.view.text(), MOST)
+        let head = f.view.head
+        f.view = Code.shown(text)
+        f.view.head = head
+        if cut { s.cut = true }
+        chars = std.num.max(chars, widest(f.view))
+        if f.fields.len() > 1 { chars = std.num.max(chars, std.num.min(std.text.char_count(f.fields[1].value) + 22, WIDEST)) }
+    }
+    // A mock's three small boxes keep their size.
+    if s.section == .Mocks { for f in s.form { for i in 0..3u64 { if f.codes[i].starts.len() > 4 { s.cut = true } } } }
+    let (text, cut) = fit(s.view.text(), MOST)
+    s.view = Code.shown(text)
+    if cut { s.cut = true }
+    chars = std.num.max(chars, widest(s.view))
+    for c in s.cells {
+        if s.step > 0 && c.at != s.step { continue }
+        if c.code.starts.len() > MOST || c.out.starts.len() > MOST { s.cut = true }
+        chars = std.num.max(chars, std.num.min(std.num.max(widest(c.code), widest(c.out)) + 6, WIDEST))
+    }
+    // Whole points, so no empty edge is left.
+    s.w = std.f32.ceil((chars + 2).to_f32() * s.cw + INSET * 2.0 + 40.0)
+    s.h = std.f32.ceil(s.height())
+}
+
+priv fn State.height(s: State) -> f32 {
+    let h: f32 = 32.0
+    match s.only {
+        "request" => {
+            h += CTL + GAP + CTL
+            for c in s.form[0].codes { if c.doc.len() > 0 { h += GAP + CAPTION + tall(c) } }
+        }
+        "response" => { h += CTL + GAP + tall(s.form[0].view) }
+        "db" => { h += CTL + GAP + 20.0 + GAP + CAPTION + tall(s.form[0].codes[0]) + GAP + 22.0 + GAP + tall(s.form[0].view); if !s.form[0].fields[0].value.is_empty() { h += GAP + CAPTION + CTL } }
+        "mocks" => {
+            if s.form.is_empty() { h += 28.0 + std.num.max(std.num.max(s.list("mock").len(), std.num.min(s.list("calls").len(), CALLS)), 1).to_f32() * 55.0 }
+            else { h += CTL + GAP + CTL + GAP + WHEN_H + GAP + CAPTION + CTL + GAP + SENT_H + GAP + CAPTION + tall(s.form[0].codes[3]) }
+        }
+        // A notebook is measured by drawing it: more room than it needs, and the camera cuts the rest off.
+        _ => {
+            for c in s.cells {
+                if s.step > 0 && c.at != s.step { continue }
+                h += 260.0 + c.code.tall(MOST) + c.out.tall(MOST) + infuse.at(c.done, "checks").len().to_f32() * 60.0 + c.rows.len().to_f32() * 60.0
+                h += infuse.text_at(c.spec, "text", "").len().to_f32() * 1.2
+                for b in c.blocks { h += if b is .Fence { code } { code.tall(MOST) + 20.0 } else { 40.0 } }
+            }
+            h = std.f32.min(h + 120.0, 7000.0)
+        }
+    }
+    h
+}
+
+const CALLS: u64 = 12
+
+priv fn filled(mut v: ui.View<Msg>, s: State, f: Form, ix: u64, label: str) {
+    if f.codes[ix].doc.len() > 0 { box(mut v, s, f, ix, label, "", .Fixed(CAPTION + tall(f.codes[ix]))) }
+}
+
+priv fn named(mut v: ui.View<Msg>, name: str) { v.row("title", ui.Box { h: .Fixed(CTL), align: .Center }) { mut v => heading(mut v, name) } }
+
+/// One panel, filling the picture.
+fn panel(mut v: ui.View<Msg>, s: State) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(20.0, 16.0) })
+    v.col("panel", ui.Box { h: .Fill, gap: GAP, style: st }) { mut v =>
+        match s.only {
+            "request" => {
+                let f = s.form[0]
+                named(mut v, if f.name.is_empty() { "Request" } else { f.name })
+                address(mut v, s, f, METHODS, "URL", "")
+                filled(mut v, s, f, 0, "Query")
+                filled(mut v, s, f, 1, "Headers")
+                filled(mut v, s, f, 2, "Body")
+            }
+            "response" => {
+                let f = s.form[0]
+                v.row("title", ui.Box { h: .Fixed(CTL), gap: 10.0, align: .Center }) { mut v =>
+                    say(mut v, "m", METHODS[f.picks[0]], 13.0, ui.FACE_SEMIBOLD, method_color(METHODS[f.picks[0]]))
+                    line(mut v, "t", f.fields[1].value, 13.0, ui.FACE_MEDIUM, ink())
+                    answer_marks(mut v, f)
+                }
+                output(mut v, s, f, "Response", "This response has no body.")
+            }
+            "db" => {
+                let f = s.form[0]
+                named(mut v, if f.name.is_empty() { "Database" } else { f.name })
+                runs_on(mut v, s, f)
+                filled(mut v, s, f, 0, "SQL")
+                if !f.fields[0].value.is_empty() { entry(mut v, f, 0, "Parameters", "", .Fill) }
+                v.row("bar", ui.Box { h: .Fixed(22.0), gap: 10.0, align: .Center }) { mut v => say(mut v, "r", "Result", 13.0, ui.FACE_SEMIBOLD, ink()); result_marks(mut v, f) }
+                output(mut v, s, f, "Result", "Done. No rows came back.")
+            }
+            "mocks" => if s.form.is_empty() { mocks_and_calls(mut v, s) } else {
+                let f = s.form[0]
+                named(mut v, f.name)
+                mock(mut v, s, f)
+            }
+            _ => { let w = v.vp().w - 40.0; book(mut v, s, w) }
+        }
+    }
+}
+
+priv fn mocks_and_calls(mut v: ui.View<Msg>, s: State) {
+    let today = newest(s)
+    v.row("both", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
+        v.col("mocks", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(26.0) }) { mut v => line(mut v, "t", "Mocks", 14.0, ui.FACE_SEMIBOLD, ink()) }
+            for x in s.list("mock") { item_row(mut v, s, x) }
+            if s.list("mock").is_empty() { hint(mut v, "Nothing here yet.") }
+        }
+        v.col("calls", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(26.0) }) { mut v => line(mut v, "t", "Newest calls", 14.0, ui.FACE_SEMIBOLD, ink()) }
+            let all = s.list("calls")
+            for i in 0..std.num.min(all.len(), CALLS) { event_row(mut v, s, all[i], today) }
+            if all.is_empty() { hint(mut v, "No calls yet.") }
+        }
+    }
+}

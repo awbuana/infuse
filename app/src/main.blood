@@ -1,0 +1,171 @@
+/// `infuse app`: the engine and the window in one process. Every other command is the engine's own.
+namespace infuse.app
+
+@derive(Eq, Show)
+struct Reply { id: u64, ok: bool, text: str }
+
+/// Runs the window's jobs, so a slow request or query never holds up the screen.
+fn work(setup: infuse.Setup, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, infuse.shots.Camera, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        let j = jobs.recv() ?? return
+        let r = try { Reply { id: j.id, ok: true, text: infuse.desk.call(setup, j.name, infuse.parse_json(j.args)?)?.encode() } } catch {
+            infuse.Fail { why } => Reply { id: j.id, ok: false, text: why }
+        }
+        let _ = replies.send(move r)
+    }
+}
+
+/// Sends a new picture of the workspace whenever anyone changes it: this window, the agent, or
+/// another command in a terminal.
+fn watch(replies: std.sync.Channel<Reply>)
+    needs { sql.Db, std.sys.Clock } {
+    let seen: Option<infuse.store.Mark> = .None
+    let failed = ""
+    while true {
+        try {
+            let now = infuse.store.mark()?
+            if seen != .Some(now) {
+                let _ = replies.send(Reply { id: 0, ok: true, text: infuse.desk.picture()?.encode() })
+                seen = .Some(now)
+                failed = ""
+            }
+        } catch {
+            infuse.Fail { why } => if why != failed { failed = why.clone(); let _ = replies.send(Reply { id: 0, ok: false, text: why }) }
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+fn act(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
+    if m is .Copy(_) | .CopyCell(_) { cmds.after(std.time.millis(1400), Msg.Uncopy) }
+    if m is .Find { cmds.focus(ui.key("root").child("app").child("list").child("find").child("in")) }
+    if m is .Ask(.Place) { cmds.focus(ui.key("root").child("ask").child("center").child("panel").child("place0").child("in")) }
+    let fresh = m is .New && s.section != .Sql && !s.section.kind().is_empty()
+    s.update(move m)
+    // Something new starts with its name.
+    if fresh { cmds.focus(ui.key("root").child("app").child("around").child("page").child("title").child("name")) }
+}
+
+/// Finds the width of the text boxes' font.
+fn measure(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let cw: f32 = 0.0
+    let _ = r.with_window(.Main) { mut w => cw = w.measure_text("0123456789", 12.0, ui.FACE_MONO, "") / 10.0 }
+    if cw > 1.0 { s.cw = cw; s.sized = true }
+}
+
+/// Loads the pictures of the open page, and lets go of those it no longer shows.
+priv fn pictures(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let dir = if s.section == .Docs { infuse.text_at(s.detail, "dir", "") } else { "" }
+    let want: Vec<str> = []
+    if !dir.is_empty() { for c in s.cells { for b in c.blocks { if b is .Picture { file, .. } { want.push(file.clone()) } } } }
+    if want.is_empty() && s.art.is_empty() { return }
+    let gone: Vec<ui.ImageId> = []
+    for a in s.art { if !want.contains(a.file) && !a.id.is_none() { gone.push(a.id) } }
+    s.art.retain { a => want.contains(a.file) }
+    for id in gone { let _ = r.with_window(.Main) { mut w => w.release_image(id) } }
+    for file in want {
+        let known = false
+        for a in s.art { if a.file == file { known = true } }
+        if known { continue }
+        let made = Art { file: file.clone(), id: ui.ImageId.none() }
+        // Only pictures beside the page, never a path that leads elsewhere.
+        if file.ends_with(".png") && "${infuse.docs.file_name(file[0..file.len() - 4])}.png" == file {
+            if (try std.sys.Fs.read(std.path.join(dir, file))) is .Ok(raw) {
+                if (try image.png_decode(raw.view_of(), image.Caps {}, .Pillow)) is .Ok(p) {
+                    let id = ui.ImageId.none()
+                    let _ = r.with_window(.Main) { mut w => id = w.upload_image(p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()) }
+                    made = Art { file: file.clone(), id, w: p.w.to_f32(), h: p.h.to_f32() }
+                }
+            }
+        }
+        s.art.push(move made)
+        r.invalidate(.Main)
+    }
+}
+
+/// Everything between two turns of the window: clipboard, outgoing jobs, finished ones.
+fn between(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, peek: std.sync.Shared<std.sync.Mutex<infuse.app.booth.Peek>>) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    if !s.sized { measure(mut r, mut s) }
+    infuse.app.booth.serve(peek, s)
+    pictures(mut r, mut s)
+    let clip = std.mem.replace(mut s.clip, .Idle)
+    match move clip {
+        .Put { text } => { let _ = r.with_window(.Main) { mut w => let _ = w.clipboard_write(text) } }
+        .Take => {
+            let got = ""
+            let _ = r.with_window(.Main) { mut w => got = w.clipboard_read() ?? "" }
+            if !got.is_empty() { s.paste(got); r.invalidate(.Main) }
+        }
+        .Idle => ()
+    }
+    for j in std.mem.replace(mut s.jobs, []) { let _ = jobs.send(j.clone()) }
+    loop {
+        match move replies.try_recv() {
+            .Ok(a) => { s.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0; s.answer(a.id, a.ok, a.text); r.invalidate(.Main) }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn window(setup: infuse.Setup, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, peek: std.sync.Shared<std.sync.Mutex<infuse.app.booth.Peek>>) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    r.set_idle_wait_ms(50)
+    let s = State.new(setup.mock_url())
+    while r.next(mut s, shell, draw, act) && !s.quit { between(mut r, mut s, jobs, replies, peek) }
+    r.close()
+}
+
+priv fn open(peek: std.sync.Shared<std.sync.Mutex<infuse.app.booth.Peek>>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, infuse.keychain.Sys, ui.WindowHost, infuse.shots.Camera } fails { infuse.Fail } {
+    let s = infuse.setup()?
+    let ports = infuse.server.open(s) catch {
+        std.sys.IoError { kind, .. } => fail infuse.Fail { why: "cannot listen on ports ${s.port} and ${s.mock_port}: $kind. Is Infuse already open?" }
+    }
+    defer infuse.server.Ports.close(move ports)
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            provide { sql.sqlite.Open(std.path.join(s.home, "workspace.db"), .{}) } {
+                infuse.store.init()?
+                infuse.store.move_secrets(s)?
+                let t = infuse.token(s)?
+                let jobs = std.sync.Channel.new<Job>(0)
+                let replies = std.sync.Channel.new<Reply>(0)
+                scope {
+                    let engine = fork { infuse.server.run(s, t, ports) ?? () }
+                    let watcher = fork { watch(replies) }
+                    let w1 = fork { work(s, jobs, replies) }
+                    let w2 = fork { work(s, jobs, replies) }
+                    let w3 = fork { work(s, jobs, replies) }
+                    let w4 = fork { work(s, jobs, replies) }
+                    window(s, jobs, replies, peek)
+                    // The servers never return, so the process ends here with them.
+                    std.os.exit(0)
+                    // Not reached: Blood asks for an owner of each task and channel on paper too.
+                    std.tasks.Task.cancel(move engine)
+                    std.tasks.Task.cancel(move watcher)
+                    std.tasks.Task.cancel(move w1)
+                    std.tasks.Task.cancel(move w2)
+                    std.tasks.Task.cancel(move w3)
+                    std.tasks.Task.cancel(move w4)
+                }
+                std.sync.Channel.release(move jobs)
+                std.sync.Channel.release(move replies)
+            }
+        } catch {
+            infuse.Fail { why } => fail infuse.Fail { why }
+            e => fail infuse.Fail { why: "cannot open the workspace: $e" }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let peek = std.sync.Shared.new_mutex<infuse.app.booth.Peek>(infuse.app.booth.Peek {})
+    defer std.sync.Shared.release_mutex(move peek)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, infuse.keychain.Sys, ui.WindowHost, infuse.app.booth.Booth(peek) } {
+        let args = std.os.args()
+        try {
+            if args.len() > 0 && args[0] == "app" { open(peek)? } else if args.len() > 0 && args[0] == "drive" { infuse.app.drive.go(peek)? } else { infuse.command(args)? }
+            0
+        } catch { infuse.Fail { why } => { std.sys.Stdio.eprintln("infuse: $why"); 1 } }
+    }
+}

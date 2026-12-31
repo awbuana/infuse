@@ -1,0 +1,98 @@
+/// `shot live DIR` opens a real window and saves it shown, changed and hidden.
+/// `shot headless DIR` renders the same view with no window.
+namespace shot
+
+@derive(Copy, Eq) enum Win { Main }
+@derive(Copy, Eq) enum Msg { Step }
+@derive(Copy) struct State { step: u64 = 0, visible: bool = true }
+
+const W: f32 = 560.0
+const H: f32 = 320.0
+
+fn draw(_id: Win, s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(28.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let card = v.style(ui.Style { radius: 12.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        v.text("title", "Infuse screenshot proof", title)
+        v.text("sub", "POST http://localhost:4290/orders", muted)
+        v.col("card", ui.Box { gap: 8.0, style: card }) { mut v =>
+            v.text("status", "201 Created", ui.StyleId.none())
+            v.text("auth", "Authorization: Bearer ••••••••", muted)
+            v.text("step", "Step ${s.step}", ui.StyleId.none())
+        }
+    }
+}
+
+fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg { .Step => { s.step += 1; s.visible = s.step < 5 } }
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "Infuse", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: W, h: H }, visible: s.visible } })
+    sh.every("step", std.time.millis(300), .Step)
+}
+
+/// The window's own rendered pixels as PNG bytes.
+fn capture(sh: ui.Window) -> Option<Vec<u8>> needs { ui.WindowHost } {
+    let size = sh.pixel_size()
+    if size.is_empty() { return .None }
+    let total = size.byte_len()
+    let px: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut px, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total { return .None }
+    let rgba: Vec<u8> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        rgba.push(px.get(i + 2))
+        rgba.push(px.get(i + 1))
+        rgba.push(px.get(i))
+        rgba.push(px.get(i + 3))
+        i += 4
+    }
+    match try image.png_encode(image.Image { w: size.w, h: size.h, pixels: move rgba }) {
+        .Ok(png) => .Some(png.clone())
+        .Err(_) => .None
+    }
+}
+
+fn save(mut r: ui.app.Runner<Win, Msg>, path: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let .Some(ix) = r.find_slot(.Main) else { return false }
+    let .Some(slot) = r.take_slot(ix) else { return false }
+    let start = ui.WindowHost.now_ns()
+    let png = capture(slot.sh)
+    let ms = (ui.WindowHost.now_ns() - start) / 1000000
+    let size = slot.sh.pixel_size()
+    r.restore_slot(ix, move slot)
+    let .Some(bytes) = png else { std.sys.Stdio.eprintln("FAIL $path: no pixels"); return false }
+    let ok = (try std.sys.Fs.write_atomic(path, bytes.view_of())) is .Ok(_)
+    std.sys.Stdio.eprintln("${if ok { "saved" } else { "FAIL" }} $path ${size.w}x${size.h} ${bytes.len()} bytes in $ms ms")
+    ok
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: shot live|headless DIR"); return 2 }
+    let live = args[0] == "live"
+    let dir = args[1].clone()
+    provide { ui.WindowHost } {
+        let r = if live { ui.app.Runner.open<Win, Msg>() } else { ui.app.Runner.open_headless<Win, Msg>() }
+        let s = State {}
+        let seen: u64 = 0
+        let good = true
+        while r.next(mut s, shell, draw, update) {
+            if s.step == seen { continue }
+            seen = s.step
+            let name = if !live { "headless" } else if s.step == 2 { "live" } else if s.step == 4 { "changed" } else { "hidden" }
+            if (live && (s.step == 2 || s.step == 4 || s.step == 7)) || (!live && s.step == 2) { good = save(mut r, "$dir/$name.png") && good }
+            if s.step >= 7 || (!live && s.step >= 2) { break }
+        }
+        r.close()
+        if good && seen >= 2 { 0 } else { 1 }
+    }
+}

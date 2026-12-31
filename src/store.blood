@@ -1,0 +1,258 @@
+/// The workspace: named JSON documents, an event log, and secrets kept outside the database.
+namespace infuse.store
+
+const SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS item(kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(kind, name));
+    CREATE TABLE IF NOT EXISTS event(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS event_kind ON event(kind, id);
+    """
+
+const KEEP_EVENTS: i64 = 20000
+
+@derive(sql.Row)
+priv struct Row { name: str, body: str }
+
+@derive(sql.Row)
+priv struct EventRow { id: i64, at: str, body: str }
+
+@derive(sql.Row)
+priv struct FullRow { kind: str, name: str, body: str }
+
+priv fn oops(e: sql.Error) -> infuse.Fail { infuse.Fail { why: "workspace storage: $e" } }
+
+pub fn init() needs { sql.Db } fails { infuse.Fail } {
+    sql.exec_script(SCHEMA) catch { e => fail oops(e) }
+}
+
+pub fn put(kind: str, name: str, body: std.json.Value) needs { sql.Db, std.sys.Clock } fails { infuse.Fail } {
+    let now = std.time.wall_ns()
+    let _ = sql.exec(
+        "INSERT INTO item(kind, name, body, updated) VALUES(?, ?, ?, ?) ON CONFLICT(kind, name) DO UPDATE SET body = excluded.body, updated = excluded.updated",
+        [sql.text(kind), sql.text(name), sql.text(body.encode()), sql.int(now)],
+    ) catch { e => fail oops(e) }
+}
+
+pub fn find(kind: str, name: str) -> Option<std.json.Value> needs { sql.Db } fails { infuse.Fail } {
+    let row = sql.query_opt<Row>("SELECT name, body FROM item WHERE kind = ? AND name = ?", [sql.text(kind), sql.text(name)]) catch { e => fail oops(e) }
+    if row is .Some(r) { return .Some(infuse.parse_json(r.body)?) }
+    .None
+}
+
+pub fn get(kind: str, name: str) -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    if find(kind, name)? is .Some(v) { return v.clone() }
+    let known = ""
+    for (n, _) in all(kind)? { if !known.is_empty() { known.push(", ") }; known.push(n) }
+    fail infuse.Fail { why: "no $kind named '$name' (known: ${if known.is_empty() { "none" } else { known }})" }
+}
+
+/// Every item of a kind, newest change first.
+pub fn all(kind: str) -> Vec<(str, std.json.Value)> needs { sql.Db } fails { infuse.Fail } {
+    let rows = sql.query_as<Row>("SELECT name, body FROM item WHERE kind = ? ORDER BY updated DESC, name", [sql.text(kind)]) catch { e => fail oops(e) }
+    let out: Vec<(str, std.json.Value)> = []
+    for r in rows { out.push((r.name.clone(), infuse.parse_json(r.body)?)) }
+    out
+}
+
+pub fn drop(kind: str, name: str) -> bool needs { sql.Db } fails { infuse.Fail } {
+    let n = sql.exec("DELETE FROM item WHERE kind = ? AND name = ?", [sql.text(kind), sql.text(name)]) catch { e => fail oops(e) }
+    n > 0
+}
+
+pub fn log(kind: str, body: std.json.Value) -> i64 needs { sql.Db, std.sys.Clock } fails { infuse.Fail } {
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let row = sql.returning_one<EventRow>(
+        "INSERT INTO event(kind, at, body) VALUES(?, ?, ?) RETURNING id, at, body",
+        [sql.text(kind), sql.text(at), sql.text(body.encode())],
+    ) catch { e => fail oops(e) }
+    if row.id % 500 == 0 {
+        let _ = sql.exec("DELETE FROM event WHERE id < ?", [sql.int(row.id - KEEP_EVENTS)]) catch { e => fail oops(e) }
+    }
+    row.id
+}
+
+/// The newest `limit` events, newest first. Each carries its `id` and `at`.
+pub fn events(kind: str, limit: u64) -> Vec<std.json.Value> needs { sql.Db } fails { infuse.Fail } {
+    let rows = sql.query_as<EventRow>(
+        "SELECT id, at, body FROM event WHERE kind = ? ORDER BY id DESC LIMIT ?", [sql.text(kind), sql.int(limit.to_i64())],
+    ) catch { e => fail oops(e) }
+    let out: Vec<std.json.Value> = []
+    for r in rows { out.push(stamped(r)?) }
+    out
+}
+
+/// The newest run of a test. `full` leaves out runs of a single step.
+pub fn last_run(name: str, full: bool) -> Option<std.json.Value> needs { sql.Db } fails { infuse.Fail } {
+    let row = sql.query_opt<EventRow>(
+        "SELECT id, at, body FROM event WHERE kind = 'run' AND json_extract(body, '$$.test') = ? AND (? = 0 OR json_extract(body, '$$.only') IS NULL) ORDER BY id DESC LIMIT 1",
+        [sql.text(name), sql.int(if full { 1 } else { 0 })],
+    ) catch { e => fail oops(e) }
+    if row is .Some(r) { return .Some(stamped(r)?) }
+    .None
+}
+
+pub fn event(kind: str, id: u64) -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    let row = sql.query_opt<EventRow>("SELECT id, at, body FROM event WHERE kind = ? AND id = ?", [sql.text(kind), sql.int(id.to_i64())]) catch { e => fail oops(e) }
+    if row is .Some(r) { return stamped(r)? }
+    fail infuse.Fail { why: "no $kind with id $id" }
+}
+
+priv fn stamped(r: EventRow) -> std.json.Value fails { infuse.Fail } {
+    let v = infuse.parse_json(r.body)?
+    infuse.with(infuse.with(v, "id", std.json.Value.from_i64(r.id)), "at", infuse.jstr(r.at))
+}
+
+pub fn clear(kind: str) needs { sql.Db } fails { infuse.Fail } {
+    let _ = sql.exec("DELETE FROM event WHERE kind = ?", [sql.text(kind)]) catch { e => fail oops(e) }
+}
+
+@derive(sql.Row, Eq, Copy)
+pub struct Mark { items: i64, newest: i64, events: i64, last: i64 }
+
+/// Changes whenever anything in the workspace does, whichever process did it.
+pub fn mark() -> Mark needs { sql.Db } fails { infuse.Fail } {
+    sql.query_one<Mark>("SELECT (SELECT COUNT(*) FROM item) AS items, (SELECT COALESCE(MAX(updated), 0) FROM item) AS newest, (SELECT COUNT(*) FROM event) AS events, (SELECT COALESCE(MAX(id), 0) FROM event) AS last", []) catch { e => fail oops(e) }
+}
+
+/// Moves the mark after a change the database does not hold, such as a secret.
+pub fn touch() needs { sql.Db, std.sys.Clock } fails { infuse.Fail } { put("internal", "touched", .Null)? }
+
+/// Everything except history, the signing key and secrets.
+pub fn export() -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    let rows = sql.query_as<FullRow>("SELECT kind, name, body FROM item WHERE kind <> 'internal' ORDER BY kind, name", []) catch { e => fail oops(e) }
+    let out: Vec<std.json.Value> = []
+    for r in rows {
+        let o = std.json.object()
+        o.push("kind", infuse.jstr(r.kind))
+        o.push("name", infuse.jstr(r.name))
+        o.push("body", infuse.parse_json(r.body)?)
+        out.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("infuse_export", infuse.jnum(1))
+    o.push("items", infuse.list_of(out))
+    o.finish()
+}
+
+pub fn load_export(v: std.json.Value) -> u64 needs { sql.Db, std.sys.Clock } fails { infuse.Fail } {
+    if infuse.num_at(v, "infuse_export", 0) != 1 { fail infuse.Fail { why: "this is not an Infuse export file" } }
+    let n: u64 = 0
+    for x in infuse.items(infuse.at(v, "items")) {
+        let kind = infuse.need_text(x, "kind")?
+        if kind == "internal" { continue }
+        put(kind, infuse.need_text(x, "name")?, infuse.at(x, "body"))?
+        n += 1
+    }
+    n
+}
+
+// Secrets, as one JSON object: in the Keychain on a Mac, elsewhere in a file only its owner can read.
+
+priv fn on_mac() -> bool { std.os.target() is .MacOs }
+
+priv fn secrets_path(setup: infuse.Setup) -> str { std.path.join(setup.home, "secrets.json") }
+
+priv fn secrets_file(setup: infuse.Setup) -> Option<std.json.Value> needs { std.sys.Fs } fails { infuse.Fail } {
+    let p = secrets_path(setup)
+    let there = std.sys.Fs.exists(p) ?? fail infuse.Fail { why: "cannot look for $p" }
+    if !there { return .None }
+    let raw = std.sys.Fs.read_text(p) ?? fail infuse.Fail { why: "cannot read the secrets file" }
+    .Some(infuse.parse_json(raw)?)
+}
+
+priv fn secrets(setup: infuse.Setup) -> std.json.Value needs { std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    if on_mac() {
+        if infuse.keychain.read(setup.home)? is .Some(raw) { return infuse.parse_json(raw)? }
+    } else {
+        if secrets_file(setup)? is .Some(v) { return v.clone() }
+    }
+    std.json.object().finish()
+}
+
+/// Moves a `secrets.json` left by an earlier version into the Keychain. The file goes only after
+/// the Keychain gives back everything that was in it.
+pub fn move_secrets(setup: infuse.Setup) needs { std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    if !on_mac() { return }
+    let .Some(old) = secrets_file(setup)? else { return }
+    let p = secrets_path(setup)
+    if !(old is .Object { .. }) { fail infuse.Fail { why: "$p is not a list of secrets, so it was left alone" } }
+    let v = secrets(setup)?
+    for (k, x) in infuse.members(old) { v = infuse.with(v, k, x) }
+    infuse.keychain.write(setup.home, v.encode())?
+    let saved = secrets(setup)?
+    for (k, x) in infuse.members(old) {
+        if infuse.at(saved, k) != x { fail infuse.Fail { why: "the Keychain did not keep every secret, so $p was left alone" } }
+    }
+    std.sys.Fs.remove(p) ?? fail infuse.Fail { why: "secrets are in the Keychain now, but $p could not be deleted" }
+}
+
+pub fn secret(setup: infuse.Setup, id: str) -> str needs { std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    infuse.text_at(secrets(setup)?, id, "")
+}
+
+pub fn set_secret(setup: infuse.Setup, id: str, value: str) needs { std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    let v = infuse.with(secrets(setup)?, id, infuse.jstr(value)).encode()
+    if on_mac() { infuse.keychain.write(setup.home, v)? } else { write_private(secrets_path(setup), v)? }
+}
+
+/// Forgets every secret `gone` picks by its id.
+pub fn drop_secrets(setup: infuse.Setup, gone: |str| -> bool) needs { std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    let kept = std.json.object()
+    let any = false
+    for (k, x) in infuse.members(secrets(setup)?) { if gone(k) { any = true } else { kept.push(k, x.clone()) } }
+    if !any { return }
+    let v = kept.finish().encode()
+    if on_mac() { infuse.keychain.write(setup.home, v)? } else { write_private(secrets_path(setup), v)? }
+}
+
+/// Replaces a file so that only its owner can read it, whatever the folder allows.
+pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { infuse.Fail } {
+    let part = "$path.new"
+    std.sys.Fs.remove(part) ?? ()
+    try {
+        // `Fs.write` creates new files with mode 0600.
+        std.sys.Fs.write(part, std.bytes.of_str(text))?
+        std.sys.Fs.rename(part, path)?
+    } catch { _ => fail infuse.Fail { why: "cannot write $path" } }
+}
+
+/// Every secret value, for masking.
+pub fn secret_values(setup: infuse.Setup) -> Vec<str> needs { std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    let out: Vec<str> = []
+    for (_, v) in infuse.members(secrets(setup)?) { out.push(infuse.display(v)) }
+    out
+}
+
+// Environments.
+
+pub fn active_env() -> str needs { sql.Db } fails { infuse.Fail } {
+    if find("setting", "environment")? is .Some(v) { return infuse.text_at(v, "name", "local") }
+    "local"
+}
+
+/// The active environment's variables, its secret ones included, plus `mock_url`.
+pub fn vars(setup: infuse.Setup) -> std.json.Value needs { sql.Db, std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    let name = active_env()?
+    let out = std.json.object()
+    out.push("mock_url", infuse.jstr(setup.mock_url()))
+    if find("environment", name)? is .Some(v) {
+        for (k, x) in infuse.members(v) { out.push(k, x.clone()) }
+    }
+    let prefix = "env:$name:"
+    for (k, x) in infuse.members(secrets(setup)?) {
+        if k.starts_with(prefix) { out.push(k[prefix.len()..].clone(), x.clone()) }
+    }
+    out.finish()
+}
+
+/// Names of the secret environment variables, as `environment/NAME`.
+pub fn secret_names(setup: infuse.Setup) -> Vec<str> needs { std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    let out: Vec<str> = []
+    for (k, _) in infuse.members(secrets(setup)?) {
+        if k.starts_with("env:") {
+            let n: str = k[4..].clone()
+            let shown: str = n.replace(":", "/").clone()
+            out.push(shown)
+        }
+    }
+    out
+}

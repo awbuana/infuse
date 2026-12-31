@@ -1,0 +1,270 @@
+/// Tests as notebooks: what each cell says and does, what came back, and how tests are grouped.
+namespace infuse.app
+
+/// One step of a test, or a stretch of text.
+struct Cell {
+    kind: str
+    name: str = ""
+    /// A note, or a page.
+    blocks: Vec<Block> = []
+    /// What the step does, and the short facts beside it.
+    code: Code
+    about: str = ""
+    /// The step's part in the run on show, if it has one.
+    done: std.json.Value = .Null
+    out: Code
+    rows: Vec<Vec<Vec<Bit>>> = []
+    /// 0 is the body, 1 the headers.
+    tab: u64 = 0
+    /// Where the step stands in its test, counted from 1.
+    at: u64 = 0
+    spec: std.json.Value = .Null
+    /// Whether it was edited since it last ran.
+    changed: bool = false
+}
+
+/// A picture of the page on show, once it is loaded.
+struct Art { file: str, id: ui.ImageId, w: f32 = 1.0, h: f32 = 1.0 }
+
+const SHOWN_ROWS: u64 = 20
+
+fn note_cell(text: str) -> Cell { Cell { kind: "note", blocks: blocks_of(text), code: Code.shown(""), out: Code.shown("") } }
+
+priv fn without(v: std.json.Value, names: [str]) -> std.json.Value {
+    let o = std.json.object()
+    for (k, x) in infuse.members(v) {
+        let drop = false
+        for n in names { if n == k { drop = true } }
+        if !drop { o.push(k, x.clone()) }
+    }
+    o.finish()
+}
+
+const OWN: [str; 8] = ["type", "name", "expect", "save", "wait_ms", "always", "use", "text"]
+
+/// A request step with the saved request it starts from filled in.
+fn State.request_of(s: State, spec: std.json.Value) -> std.json.Value {
+    let saved = infuse.text_at(spec, "use", "")
+    let made = if saved.is_empty() { std.json.object().finish() } else { bare(s.saved("request", saved) ?? .Null) }
+    for (k, x) in infuse.members(without(spec, OWN)) { made = infuse.with(made, k, x) }
+    made
+}
+
+/// A step that was written down before runs kept their steps.
+priv fn old_spec(x: std.json.Value) -> std.json.Value {
+    let r = infuse.at(x, "result")
+    let v = infuse.with(infuse.with(.Null, "type", infuse.at(x, "type")), "name", infuse.at(x, "name"))
+    for (k, y) in infuse.members(infuse.at(r, "request")) { v = infuse.with(v, k, y) }
+    for k in ["sql", "connection", "params"] { if !infuse.at(r, k).is_null() { v = infuse.with(v, k, infuse.at(r, k)) } }
+    v
+}
+
+fn State.cell(s: State, spec: std.json.Value, done: std.json.Value, at: u64) -> Cell {
+    let kind = infuse.text_at(spec, "type", "")
+    if kind == "note" { let n = note_cell(infuse.text_at(spec, "text", "")); n.at = at; return n }
+    let (code, about): (Code, str) = match kind {
+        "request" => (Code.lit(infuse.docs.http_text(s.request_of(spec)), .Http), infuse.text_at(spec, "use", ""))
+        "sql" => {
+            let text = infuse.text_at(spec, "sql", "")
+            let p = infuse.at(spec, "params")
+            if p.len() > 0 { text.push("\n-- with ${p.encode()}") }
+            (Code.lit(text, .Sql), infuse.text_at(spec, "connection", ""))
+        }
+        "mock" => {
+            let r = infuse.at(spec, "response")
+            let text = "${infuse.docs.http_text(infuse.with(infuse.with(infuse.with(infuse.with(.Null, "method", infuse.jstr(infuse.text_at(spec, "method", "ANY"))), "path", infuse.at(spec, "path")), "headers", infuse.at(spec, "headers")), "body", infuse.at(spec, "body")))}"
+            (Code.lit(text, .Http), infuse.text_at(spec, "mock", ""))
+        }
+        "mock_calls" => (Code.shown(""), infuse.text_at(spec, "mock", "any mock"))
+        "reset_mocks" => (Code.shown(""), "")
+        "set" => (Code.shown(to_lines(infuse.at(spec, "values"), " = ")), "")
+        _ => (Code.shown(to_lines(without(spec, OWN), " = ")), "")
+    }
+    let c = Cell { kind: kind.clone(), name: infuse.text_at(spec, "name", kind), code, about: about.clone(), done: done.clone(), out: Code.shown(""), at, spec: spec.clone() }
+    c.show()
+    c
+}
+
+/// Fills in what came back.
+fn Cell.show(mut c: Cell) {
+    let r = infuse.at(c.done, "result")
+    c.rows = []
+    let v: std.json.Value = match c.kind {
+        "request" => infuse.at(r, if c.tab == 1 { "headers" } else { "body" })
+        "sql" => std.json.Value.Null
+        "token" => infuse.at(r, "claims")
+        "mock_calls" => infuse.at(r, "calls")
+        // What a mock will answer is known before it runs.
+        "mock" => infuse.at(infuse.at(c.spec, "response"), "body")
+        _ => .Null
+    }
+    let text = if c.kind == "mock_calls" && v.len() == 0 { "" } else { readable(v) }
+    if c.kind == "sql" && !r.is_null() {
+        text = table(r)
+        let cols = infuse.items(infuse.at(r, "columns"))
+        let rows = infuse.items(infuse.at(r, "rows"))
+        if !cols.is_empty() {
+            let head: Vec<Vec<Bit>> = []
+            for x in cols { head.push([Bit { text: infuse.display(x), color: FAINT }]) }
+            c.rows.push(move head)
+            for i in 0..std.num.min(rows.len(), SHOWN_ROWS) {
+                let line: Vec<Vec<Bit>> = []
+                for x in cols {
+                    let y = infuse.at(rows[i], infuse.display(x))
+                    let t = infuse.display(y)
+                    if t.len() > 300 { t = "${t[0..std.text.floor_char_boundary(t, 300)]}..." }
+                    line.push([if y.is_null() { Bit { text: "NULL", color: FAINT } } else { Bit { text: t, color: if y.is_number() { AMBER } else { INK } } }])
+                }
+                c.rows.push(move line)
+            }
+        }
+    }
+    c.out = Code.shown(text)
+}
+
+/// The newest run of a test, or 0. `full` leaves out runs of one step.
+fn State.newest_run(s: State, name: str, full: bool) -> (u64, bool) {
+    for e in s.list("runs") {
+        if infuse.text_at(e, "a", "") == name && (!full || infuse.at(e, "b").is_null()) { return (infuse.num_at(e, "id", 0), infuse.text_at(e, "c", "") == "1") }
+    }
+    (0, false)
+}
+
+/// Builds the cells on show from the chosen test and run, or from the open page.
+fn State.fill(mut s: State) {
+    let tabs: Vec<u64> = []
+    for c in s.cells { tabs.push(c.tab) }
+    let out: Vec<Cell> = []
+    if s.section == .Docs {
+        if !s.detail.is_null() {
+            let c = note_cell(infuse.text_at(s.detail, "page", ""))
+            // The window shows the title above the page.
+            if c.blocks.len() > 1 { if c.blocks[0] is .Head { level, .. } { if level == 1 { let _ = try c.blocks.remove(0) } } }
+            out.push(move c)
+        }
+        s.cells = move out
+        return
+    }
+    let ran = infuse.items(infuse.at(s.detail, "steps"))
+    if s.pinned || s.saved("test", s.chosen) is .None {
+        for i in 0..ran.len() {
+            let spec = infuse.at(ran[i], "spec")
+            out.push(s.cell(if spec.is_null() { old_spec(ran[i]) } else { spec }, ran[i], i + 1))
+        }
+    } else {
+        let steps = infuse.items(infuse.at(s.saved("test", s.chosen) ?? .Null, "steps"))
+        for i in 0..steps.len() {
+            let same = i < ran.len() && infuse.at(ran[i], "spec") == infuse.mask(steps[i], [], true)
+            let c = s.cell(steps[i], if same { ran[i].clone() } else { .Null }, i + 1)
+            c.changed = !same && i < ran.len()
+            out.push(move c)
+        }
+    }
+    for i in 0..std.num.min(tabs.len(), out.len()) { if out[i].kind == "request" && tabs[i] == 1 { out[i].tab = 1; out[i].show() } }
+    s.cells = move out
+}
+
+/// Opens a test with its newest run.
+fn State.open_test(mut s: State, name: str) {
+    s.chosen = name.clone()
+    s.pinned = false
+    s.on_feature = false
+    s.event = 0
+    s.detail = .Null
+    s.cells = []
+    s.seen = s.saved("test", name) ?? .Null
+    s.fill()
+    let (id, _) = s.newest_run(name, false)
+    if id > 0 { s.load_run(id) }
+}
+
+fn State.load_run(mut s: State, id: u64) {
+    s.event = id
+    let _ = s.ask_for(.Event, "desk.event", infuse.with(infuse.with(.Null, "kind", infuse.jstr("run")), "id", infuse.jnum(id)))
+}
+
+fn State.open_doc(mut s: State, file: str) {
+    s.chosen = file.clone()
+    s.detail = .Null
+    s.cells = []
+    s.seen = s.saved("doc", file) ?? .Null
+    let _ = s.ask_for(.Page, "desk.doc", infuse.with(.Null, "name", infuse.jstr(file)))
+}
+
+/// Keeps the open notebook or page up to date while the agent works.
+fn State.follow(mut s: State) {
+    if s.chosen.is_empty() { return }
+    if s.section == .Docs {
+        let now = s.saved("doc", s.chosen) ?? .Null
+        if now != s.seen { let file = s.chosen.clone(); s.open_doc(file) }
+    }
+    if s.section == .Tests && !s.on_feature && !s.pinned {
+        let now = s.saved("test", s.chosen) ?? .Null
+        if now != s.seen { s.seen = now; s.fill() }
+        let (id, _) = s.newest_run(s.chosen, false)
+        // This window's own run comes back by itself.
+        if id > s.event && !s.is_running(s.chosen) { s.load_run(id) }
+    }
+}
+
+struct Group { project: str, feature: str, tests: Vec<str> }
+
+/// Tests by project and feature, each in order of name. Tests that are not filed come last.
+fn State.groups(s: State) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for x in s.list("test") {
+        let b = infuse.at(x, "body")
+        let (project, feature) = (infuse.text_at(b, "project", ""), infuse.text_at(b, "feature", ""))
+        let name = infuse.text_at(x, "name", "")
+        let at = out.find_index { g => g.project == project && g.feature == feature }
+        if at is .Some(i) { out[i].tests.push(name) } else { out.push(Group { project, feature, tests: [name] }) }
+    }
+    for g in mut out { g.tests.sort_by_key { n => n.clone() } }
+    out.sort_by_key { g => "${if g.project.is_empty() { "2" } else { "1${g.project}" }}\n${if g.feature.is_empty() { "2" } else { "1${g.feature}" }}" }
+    out
+}
+
+/// The page written about a feature, if there is one.
+fn State.page_of(s: State, project: str, feature: str) -> Option<(str, std.json.Value)> {
+    for x in s.list("doc") {
+        let b = infuse.at(x, "body")
+        if infuse.at(b, "run_id").is_null() && infuse.text_at(b, "feature", "") == feature && infuse.text_at(b, "project", "") == project && !(project.is_empty() && feature.is_empty()) { return .Some((infuse.text_at(x, "name", ""), b)) }
+    }
+    .None
+}
+
+fn feature_key(project: str, feature: str) -> str { "feature $project/$feature" }
+fn step_key(name: str, at: u64) -> str { "step $at of $name" }
+
+priv fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// A request as a curl command.
+fn curl(q: std.json.Value) -> str {
+    let m = std.text.ascii_upper_str(infuse.text_at(q, "method", "GET"))
+    let url = infuse.text_at(q, "url", "")
+    let query = infuse.members(infuse.at(q, "query"))
+    let out = "curl -X $m"
+    for (k, v) in infuse.members(infuse.at(q, "headers")) { out.push(" \\\n  -H ${quoted("$k: ${infuse.display(v)}")}") }
+    let body = infuse.at(q, "body")
+    let form = infuse.text_at(q, "body_type", "") == "form"
+    if form { for (k, v) in infuse.members(body) { out.push(" \\\n  --data-urlencode ${quoted("$k=${infuse.display(v)}")}") } }
+    else if !body.is_null() {
+        if !body.is_str() { out.push(" \\\n  -H 'Content-Type: application/json'") }
+        out.push(" \\\n  --data-raw ${quoted(infuse.display(body))}")
+    }
+    for i in 0..query.len() { url.push("${if i == 0 && !url.contains("?") { "?" } else { "&" }}${infuse.client.escaped(query[i].0)}=${infuse.client.escaped(infuse.display(query[i].1))}") }
+    out.push(" \\\n  ${quoted(url)}")
+    out
+}
+
+/// What the copy button of a cell takes: a curl command, the SQL, or what came back.
+fn Cell.taken(c: Cell, s: State) -> str {
+    match c.kind {
+        "request" => {
+            let sent = infuse.at(infuse.at(c.done, "result"), "request")
+            curl(if sent.is_null() { s.request_of(c.spec) } else { sent })
+        }
+        "sql" => infuse.text_at(c.spec, "sql", "")
+        _ => if c.code.doc.len() > 0 { c.code.text() } else { c.out.text() }
+    }
+}

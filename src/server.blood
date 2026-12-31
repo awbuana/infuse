@@ -1,0 +1,129 @@
+/// The engine's two local servers: tools for the bridge and the app, and the mocks for your API.
+namespace infuse.server
+
+const TOOL_WORKERS: u64 = 4
+/// A mock with a delay holds one worker, so this many delayed calls can overlap.
+const MOCK_WORKERS: u64 = 8
+
+priv fn header_lines(req: http.Request) -> std.json.Value {
+    let sp = req.head.headers
+    let off = sp.off.to_u64()
+    let text = std.text.from_utf8_lossy(req.rx.view_range(off, off + sp.len.to_u64()))
+    let o = std.json.object()
+    for line in text.split("\r\n") {
+        let cut = line.find(":") ?? continue
+        let name: str = line[0..cut].clone()
+        let value: str = line[cut + 1..].trim().clone()
+        o.push(std.text.ascii_lower_str(name), .Str(value))
+    }
+    o.finish()
+}
+
+priv fn json_response(status: u16, v: std.json.Value) -> http.Response {
+    http.Response.text(status, v.encode()).with_content_type("application/json")
+}
+
+priv fn problem(status: u16, why: str) -> http.Response {
+    let o = std.json.object()
+    o.push("error", infuse.jstr(why))
+    json_response(status, o.finish())
+}
+
+/// `POST /tool/NAME` with the workspace token. The token keeps web pages and other users out.
+pub layer ToolsApp(move setup: infuse.Setup, move token: str): http.App
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, infuse.shots.Camera, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/tool/{name}", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let given = req.bearer() ?? ""
+        if !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(token)) { return problem(401, "wrong or missing workspace token") }
+        let raw = std.text.from_utf8_lossy(req.body_bytes())
+        try {
+            let args = infuse.parse_json(if raw.is_empty() { "{}" } else { raw })?
+            json_response(200, infuse.tools.call(setup, req.param(0) ?? "", args)?)
+        } catch { infuse.Fail { why } => problem(400, why) }
+    }
+}
+
+pub layer MocksApp(move setup: infuse.Setup): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, infuse.keychain.Sys } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let headers = header_lines(req)
+        let kind = infuse.text_at(headers, "content-type", "")
+        let form = std.json.object()
+        if kind.starts_with("application/x-www-form-urlencoded") {
+            let text = std.text.from_utf8_lossy(req.body_bytes())
+            for (k, v) in http.Form.parse(text) { form.push(k.clone(), infuse.jstr(v)) }
+        }
+        let fields = form.finish()
+        let c = infuse.mocks.Call {
+            method: http.method_name(req.method()).clone()
+            path: std.text.from_utf8_lossy(req.path())
+            query: std.text.from_utf8_lossy(req.query())
+            headers: headers.clone()
+            body: if fields.len() > 0 { fields.clone() } else { infuse.client.body_value(req.body_bytes()) }
+        }
+        let base = "http://${infuse.text_at(headers, "host", "localhost")}"
+        try {
+            if infuse.keycloak.handle(c, fields, base)? is .Some(a) {
+                infuse.mocks.record(setup, c, "keycloak", a.status)?
+                return respond(a)
+            }
+            let a = infuse.mocks.answer(setup, c)?
+            if a.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(a.delay_ms.to_i64())) }
+            respond(a)
+        } catch { infuse.Fail { why } => problem(500, why) }
+    }
+}
+
+priv fn respond(a: infuse.mocks.Answer) -> http.Response {
+    let r = match a.body {
+        .Null => http.Response.empty(a.status)
+        .Str(s) => http.Response.text(a.status, s.clone())
+        other => json_response(a.status, other)
+    }
+    for (k, v) in infuse.members(a.headers) {
+        if std.text.ascii_lower_str(k) == "content-type" { r = (move r).with_content_type(infuse.display(v)) }
+        else { r = (move r).with_header(k, infuse.display(v)) }
+    }
+    r
+}
+
+/// The two open ports. Opening them first tells a second copy to stop before it shows anything.
+pub struct Ports { tools: std.os.Fd, mocks: std.os.Fd }
+
+pub fn open(setup: infuse.Setup) -> Ports needs { std.sys.Net } fails { std.sys.IoError } {
+    let tools = http.listen(setup.port)?
+    let mocks = http.listen(setup.mock_port) catch { e => { std.sys.Net.close(move tools) ?? (); fail e } }
+    Ports { tools: move tools, mocks: move mocks }
+}
+
+pub fn Ports.close(move p: Ports) needs { std.sys.Net } {
+    let Ports { tools, mocks } = move p
+    std.sys.Net.close(move tools) ?? ()
+    std.sys.Net.close(move mocks) ?? ()
+}
+
+/// Runs both servers until the process ends.
+pub fn run(setup: infuse.Setup, token: str, ports: Ports)
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, infuse.shots.Camera, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { http.RouteConflict } {
+    scope {
+        let side = fork { provide { MocksApp(setup.clone()) } { listen_with(ports.mocks, MOCK_WORKERS) } }
+        provide { ToolsApp(setup.clone(), token.clone()) } { listen_with(ports.tools, TOOL_WORKERS) }
+        let _ = std.tasks.Task.join(move side)
+    }
+}
+
+/// Answers one listener from `workers` threads at once, so a slow call does not hold up the rest.
+priv fn listen_with(listener: std.os.Fd, workers: u64) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let options = http.ServeOptions { config: http.Config { max_body: 16777216 } }
+    if workers <= 1 { http.serve_on(listener, options, { _ => .Continue }) ?? (); return }
+    scope {
+        let one = fork { http.serve_on(listener, options, { _ => .Continue }) ?? () }
+        listen_with(listener, workers - 1)
+        let _ = std.tasks.Task.join(move one)
+    }
+}

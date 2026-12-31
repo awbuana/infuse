@@ -1,0 +1,183 @@
+/// The 19 tools. The MCP bridge and the app both go through here.
+namespace infuse.tools
+
+pub struct Tool { pub name: str, pub about: str, pub schema: str, pub reads: bool }
+
+priv fn tool(name: str, reads: bool, about: str, schema: str) -> Tool {
+    Tool { name: name.clone(), about: about.clone(), schema: schema.clone(), reads }
+}
+
+const REQUEST_PROPS: str = r#""method":{"type":"string","enum":["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"]},"url":{"type":"string"},"query":{"type":"object"},"headers":{"type":"object"},"body":{"description":"JSON value, form fields or text"},"body_type":{"type":"string","enum":["json","form","text"]},"timeout_ms":{"type":"integer"}"#
+
+pub fn list() -> Vec<Tool> {
+    [
+        tool("send_request", false, "Send an HTTP request and return its status, headers, body and time. Texts can use {{variables}} from the active environment, and {{mock_url}}. Give 'use' to start from a saved request; other fields override it. Redirects are not followed.", "{\"type\":\"object\",\"properties\":{\"use\":{\"type\":\"string\"},\"variables\":{\"type\":\"object\"},$REQUEST_PROPS}}")
+        tool("save_request", false, "Save a request under a name for reuse in send_request and tests.", "{\"type\":\"object\",\"required\":[\"name\",\"url\"],\"properties\":{\"name\":{\"type\":\"string\"},$REQUEST_PROPS}}")
+        tool("list_requests", true, "List saved requests.", r#"{"type":"object","properties":{}}"#)
+        tool("set_mock", false, "Create or replace a mock. 'path' can hold {params} and end in *. 'headers' and 'body' narrow the match; body keys are paths such as items[0].sku. The response body can use {{request.path.id}}, {{request.body.x}} and {{request.headers.x}}. The most specific mock wins. Mocks are served at {{mock_url}}.", r#"{"type":"object","required":["name","path","response"],"properties":{"name":{"type":"string"},"method":{"type":"string"},"path":{"type":"string"},"headers":{"type":"object"},"body":{"type":"object"},"response":{"type":"object","properties":{"status":{"type":"integer"},"headers":{"type":"object"},"body":{},"delay_ms":{"type":"integer"}}}}}"#)
+        tool("list_mocks", true, "List mocks and the address they are served at.", r#"{"type":"object","properties":{}}"#)
+        tool("get_mock_calls", true, "Show the calls the mock server received, newest first. A call no mock matched has mock null.", r#"{"type":"object","properties":{"mock":{"type":"string"},"limit":{"type":"integer"}}}"#)
+        tool("reset_mocks", false, "Clear the call log. With remove_mocks, also delete one mock ('mock') or all of them.", r#"{"type":"object","properties":{"remove_mocks":{"type":"boolean"},"mock":{"type":"string"}}}"#)
+        tool("configure_keycloak", false, "Create or replace a mock Keycloak realm, served at {{mock_url}}/realms/NAME with discovery, JWKS, token (password, client_credentials, refresh_token), userinfo and introspection. A client without a secret is public. Users can have roles, client_roles, email, name and extra claims.", r#"{"type":"object","required":["realm"],"properties":{"realm":{"type":"string"},"issuer":{"type":"string"},"audience":{},"token_seconds":{"type":"integer"},"clients":{"type":"array","items":{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"secret":{"type":"string"}}}},"users":{"type":"array","items":{"type":"object","required":["username"],"properties":{"username":{"type":"string"},"password":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"client_roles":{"type":"object"},"email":{"type":"string"},"name":{"type":"string"},"claims":{"type":"object"}}}}}}"#)
+        tool("issue_token", false, "Get a signed token straight from the mock realm. Leave 'username' out for a service account. A negative expires_in gives an expired token. 'claims' overrides any claim.", r#"{"type":"object","required":["realm","client_id"],"properties":{"realm":{"type":"string"},"client_id":{"type":"string"},"username":{"type":"string"},"expires_in":{"type":"integer"},"claims":{"type":"object"}}}"#)
+        tool("list_connections", true, "List saved Postgres connections. Passwords are never shown. A person adds connections.", r#"{"type":"object","properties":{}}"#)
+        tool("db_schema", true, "List tables, columns, types and primary keys of a connection, optionally for one table.", r#"{"type":"object","required":["connection"],"properties":{"connection":{"type":"string"},"table":{"type":"string"}}}"#)
+        tool("run_sql", false, "Run SQL on a connection with full read and write access; there is no undo. Check the connection's host before changing data. Use $1, $2 with 'params' for values. Returns at most 500 rows. Each call has its own session.", r#"{"type":"object","required":["connection","sql"],"properties":{"connection":{"type":"string"},"sql":{"type":"string"},"params":{"type":"array"}}}"#)
+        tool("save_test", false, "Save a rerunnable test: one case, such as 'refuses an expired token'. File it under a project and a feature, so that a feature's tests run and are reported together; names are unique. Steps run in order and stop at the first failure, except steps with always true, for cleaning up. The person reads a test as a notebook, so explain what is being proved in note steps (Markdown in 'text'). Types: note, request (send_request fields), sql (run_sql fields), token (issue_token fields), mock (set_mock fields, with the mock's name in 'mock'), reset_mocks, mock_calls (get_mock_calls fields), set (values). Any step can have 'name' (a heading), 'expect' (paths in the step's result to values, or {exists|contains|gt|lt|not: x}) and 'save' (variable to path). 'wait_ms' repeats a step until it passes, for work the backend finishes later; use it only on steps that are safe to repeat. Results: request has status, headers, body; sql has rows, row_count; mock_calls has count, calls; token has access_token, claims.", r#"{"type":"object","required":["name","steps"],"properties":{"name":{"type":"string"},"project":{"type":"string"},"feature":{"type":"string"},"description":{"type":"string"},"steps":{"type":"array","items":{"type":"object","required":["type"],"properties":{"type":{"type":"string","enum":["note","request","sql","token","mock","reset_mocks","mock_calls","set"]},"name":{"type":"string"},"text":{"type":"string"},"expect":{"type":"object"},"save":{"type":"object"},"wait_ms":{"type":"integer"},"always":{"type":"boolean"}}}}}}"#)
+        tool("run_test", false, "Run a saved test and return each step's checks. With 'step', counted from 1, only that step runs, with values from the last run. With 'feature' or 'project' instead of a name, run all of its tests and return how each went; get_run has the details. With none of these, list the saved tests and their last results.", r#"{"type":"object","properties":{"name":{"type":"string"},"step":{"type":"integer"},"project":{"type":"string"},"feature":{"type":"string"},"variables":{"type":"object"}}}"#)
+        tool("get_run", true, "Show a past test run by id. Without an id, list recent runs.", r#"{"type":"object","properties":{"id":{"type":"integer"}}}"#)
+        tool("screenshot", false, "Save a PNG in the person's docs folder, drawn like the Infuse window with secrets masked, and return its file name for write_doc. Panels: 'window' is what the person has open; 'request' and 'response' show a request step of run_id, or else the newest request sent; 'request' with 'name' shows that saved request; 'db' shows the SQL and rows of a run's sql step; 'mocks' shows all mocks and the newest calls, or the mock in 'name'; 'run' shows a whole test run, or with 'step' one step of it with its result and checks. Without run_id, the newest run is used. 'step' counts from 1. 'file' names the picture and replaces one of that name.", r#"{"type":"object","properties":{"panel":{"type":"string","enum":["window","request","response","db","mocks","run"]},"name":{"type":"string"},"run_id":{"type":"integer"},"step":{"type":"integer"},"file":{"type":"string"}}}"#)
+        tool("write_doc", false, "Write a Markdown page to the person's docs folder. 'text' is your explanation; with run_id the request, response, database rows and checks of that run are added, and with feature or project the last full run of each of its tests, after a summary. Say in 'text' what changed, what was verified and what was not. The person can run the page's tests again from Infuse. 'screenshots' lists files from the screenshot tool, each a name or {file, caption}; they go after the text, unless the text already links them.", r#"{"type":"object","required":["title"],"properties":{"title":{"type":"string"},"file":{"type":"string"},"text":{"type":"string"},"run_id":{"type":"integer"},"project":{"type":"string"},"feature":{"type":"string"},"screenshots":{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"object","required":["file"],"properties":{"file":{"type":"string"},"caption":{"type":"string"}}}]}}}}"#)
+        tool("list_environments", true, "List environments, their variables and which one is active. Secret variables show only their names.", r#"{"type":"object","properties":{}}"#)
+        tool("set_environment", false, "Create or update an environment's variables, and make it active unless activate is false. Do not put secrets here; a person adds those.", r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"variables":{"type":"object"},"activate":{"type":"boolean"}}}"#)
+    ]
+}
+
+priv fn named(kind: str, key: str) -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    let out: Vec<std.json.Value> = []
+    for (n, v) in infuse.store.all(kind)? { out.push(infuse.with(v, "name", infuse.jstr(n))) }
+    let o = std.json.object()
+    o.push(key.clone(), infuse.list_of(out))
+    o.finish()
+}
+
+priv fn done(what: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("ok", infuse.jstr(what))
+    o.finish()
+}
+
+/// Every tool that does not send a request or run a test.
+pub fn simple(setup: infuse.Setup, name: str, a: std.json.Value) -> std.json.Value
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    match name {
+        "save_request" => {
+            let _ = infuse.need_text(a, "url")?
+            let n = infuse.need_text(a, "name")?
+            infuse.store.put("request", n, a)?
+            done("saved request '$n'")
+        }
+        "list_requests" => named("request", "requests")?
+        "set_mock" => {
+            infuse.mocks.check(a)?
+            let n = infuse.text_at(a, "mock", infuse.text_at(a, "name", ""))
+            if n.is_empty() { fail infuse.Fail { why: "'name' is required and must be text" } }
+            infuse.store.put("mock", n, a)?
+            done("${setup.mock_url()}${infuse.text_at(a, "path", "")} is mocked by '$n'")
+        }
+        "list_mocks" => infuse.with(named("mock", "mocks")?, "mock_url", infuse.jstr(setup.mock_url()))
+        "get_mock_calls" => infuse.mocks.calls(infuse.text_at(a, "mock", ""), infuse.num_at(a, "limit", 20))?
+        "reset_mocks" => {
+            infuse.store.clear("call")?
+            if infuse.bool_at(a, "remove_mocks", false) {
+                let one = infuse.text_at(a, "mock", "")
+                for (n, _) in infuse.store.all("mock")? { if one.is_empty() || one == n { let _ = infuse.store.drop("mock", n)? } }
+            }
+            done("reset")
+        }
+        "configure_keycloak" => {
+            let r = infuse.need_text(a, "realm")?
+            let _ = infuse.keycloak.configure(a)?
+            let o = std.json.object()
+            let base = infuse.text_at(a, "issuer", "${setup.mock_url()}/realms/$r")
+            o.push("issuer", infuse.jstr(base))
+            o.push("discovery", infuse.jstr("$base/.well-known/openid-configuration"))
+            o.push("jwks", infuse.jstr("$base/protocol/openid-connect/certs"))
+            o.push("token", infuse.jstr("$base/protocol/openid-connect/token"))
+            o.finish()
+        }
+        "issue_token" => {
+            let r = infuse.need_text(a, "realm")?
+            let realm = infuse.store.get("realm", r)?
+            let life = infuse.at(a, "expires_in").as_i64() ?? infuse.num_at(realm, "token_seconds", 300).to_i64()
+            let issuer = infuse.text_at(realm, "issuer", "${setup.mock_url()}/realms/$r")
+            infuse.keycloak.issue(issuer, realm, infuse.need_text(a, "client_id")?, infuse.text_at(a, "username", ""), life, infuse.at(a, "claims"))?
+        }
+        "list_connections" => named("connection", "connections")?
+        "db_schema" => infuse.db.schema(setup, infuse.need_text(a, "connection")?, infuse.text_at(a, "table", ""))?
+        "run_sql" => {
+            let q = infuse.need_text(a, "sql")?
+            let r = infuse.db.run(setup, infuse.need_text(a, "connection")?, q, infuse.items(infuse.at(a, "params")))?
+            r = infuse.with(infuse.with(r, "sql", infuse.jstr(q)), "connection", infuse.at(a, "connection"))
+            if infuse.at(a, "params").len() > 0 { r = infuse.with(r, "params", infuse.at(a, "params")) }
+            r
+        }
+        "save_test" => {
+            infuse.suite.check(a)?
+            let n = infuse.need_text(a, "name")?
+            let t = a.clone()
+            // Saving a test again leaves it where it was filed.
+            if infuse.store.find("test", n)? is .Some(old) {
+                for k in ["project", "feature"] { if infuse.at(t, k).is_null() && !infuse.at(old, k).is_null() { t = infuse.with(t, k, infuse.at(old, k)) } }
+            }
+            infuse.store.put("test", n, t)?
+            done("saved test '$n'")
+        }
+        "get_run" => {
+            let id = infuse.num_at(a, "id", 0)
+            if id > 0 { return infuse.store.event("run", id)? }
+            let out: Vec<std.json.Value> = []
+            for r in infuse.store.events("run", 20)? {
+                let o = std.json.object()
+                for k in ["id", "at", "test", "only", "passed", "duration_ms"] { o.push(k.clone(), infuse.at(r, k)) }
+                out.push(o.finish())
+            }
+            let o = std.json.object()
+            o.push("runs", infuse.list_of(out))
+            o.finish()
+        }
+        "write_doc" => infuse.docs.write(setup, a)?
+        "list_environments" => {
+            let all = named("environment", "environments")?
+            let hidden: Vec<std.json.Value> = []
+            for n in infuse.store.secret_names(setup)? { hidden.push(infuse.jstr(n)) }
+            infuse.with(infuse.with(all, "active", infuse.jstr(infuse.store.active_env()?)), "secret_variables", infuse.list_of(hidden))
+        }
+        "set_environment" => {
+            let n = infuse.need_text(a, "name")?
+            let v = infuse.store.find("environment", n)? ?? std.json.object().finish()
+            for (k, x) in infuse.members(infuse.at(a, "variables")) { v = infuse.with(v, k, x) }
+            infuse.store.put("environment", n, v)?
+            if infuse.bool_at(a, "activate", true) { infuse.store.put("setting", "environment", infuse.with(.Null, "name", infuse.jstr(n)))? }
+            done("environment '$n' saved")
+        }
+        _ => fail infuse.Fail { why: "unknown tool '$name'" }
+    }
+}
+
+pub fn call(setup: infuse.Setup, name: str, a: std.json.Value) -> std.json.Value
+    needs { http.Client, sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys, infuse.shots.Camera, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    match name {
+        "send_request" => {
+            let vars = infuse.store.vars(setup)?
+            for (k, v) in infuse.members(infuse.at(a, "variables")) { vars = infuse.with(vars, k, v) }
+            let spec = a.clone()
+            let saved = infuse.text_at(a, "use", "")
+            if !saved.is_empty() {
+                spec = infuse.store.get("request", saved)?
+                for (k, v) in infuse.members(a) { spec = infuse.with(spec, k, v) }
+            }
+            infuse.client.send(setup, spec, vars)?
+        }
+        "screenshot" => infuse.shots.take(setup, a)?
+        "run_test" => {
+            let n = infuse.text_at(a, "name", "")
+            let vars = infuse.at(a, "variables")
+            if !n.is_empty() { return infuse.suite.run(setup, n, infuse.store.get("test", n)?, vars, infuse.num_at(a, "step", 0))? }
+            let (project, feature) = (infuse.text_at(a, "project", ""), infuse.text_at(a, "feature", ""))
+            if !project.is_empty() || !feature.is_empty() { return infuse.suite.run_all(setup, project, feature, vars)? }
+            let out: Vec<std.json.Value> = []
+            for (name, t) in infuse.store.all("test")? {
+                let o = infuse.with(t, "name", infuse.jstr(name))
+                if infuse.store.last_run(name, true)? is .Some(r) {
+                    let last = std.json.object()
+                    for k in ["id", "at", "passed"] { last.push(k.clone(), infuse.at(r, k)) }
+                    o = infuse.with(o, "last_run", last.finish())
+                }
+                out.push(move o)
+            }
+            infuse.with(.Null, "tests", infuse.list_of(out))
+        }
+        _ => simple(setup, name, a)?
+    }
+}

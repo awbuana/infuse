@@ -1,0 +1,38 @@
+namespace infuse
+
+priv fn j(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+test "paths reach into objects and lists" {
+    let v = j(r#"{"a":{"b":[{"c":7}]}}"#)
+    assert path_get(v, "$.a.b[0].c") == .Some(jnum(7))
+    assert path_get(v, "a.b[0].c") == .Some(jnum(7))
+    assert path_get(v, "a.b[1].c") is .None
+    assert path_get(v, "a.x") is .None
+}
+
+test "a lone variable keeps its type and mixed text does not" {
+    let vars = j(r#"{"id":42,"who":"ada"}"#)
+    assert fill_value(j(r#"{"x":"{{id}}","y":"{{who}}-{{ id }}"}"#), vars)? == j(r#"{"x":42,"y":"ada-42"}"#)
+    let missing = try fill("{{gone}}", vars)
+    assert missing is .Err(_)
+}
+
+test "numbers compare by value and member order does not matter" {
+    assert same(j("1"), j("1.0"))
+    assert same(j(r#"{"a":1,"b":[2]}"#), j(r#"{"b":[2],"a":1}"#))
+    assert !same(j("1"), j(r#""1""#))
+}
+
+test "masking hides named and known secrets" {
+    let v = j(r#"{"Authorization":"Bearer x","access_token":"abc","note":"key sk-12345","id":3}"#)
+    let m = mask(v, ["sk-12345"], true)
+    assert m == j(r#"{"Authorization":"********","access_token":"********","note":"key ********","id":3}"#)
+}
+
+test "masking finds secrets inside URLs, JSON text and by many names" {
+    let secret = "a b/c \"é\""
+    assert hide("http://h/?q=a%20b%2Fc%20%22%C3%A9%22", [secret.clone()]) == "http://h/?q=********"
+    assert hide("{\"k\":\"a b/c \\\"é\\\"\"}", [secret]) == "{\"k\":\"********\"}"
+    let v = j(r#"{"url":"http://h/x?page=2&access_token=abc","api_key":"k","X-Auth-Token":"t","accessToken":"u","tokens":3}"#)
+    assert mask(v, [], true) == j(r#"{"url":"http://h/x?page=2&access_token=********","api_key":"********","X-Auth-Token":"********","accessToken":"********","tokens":3}"#)
+}

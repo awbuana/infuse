@@ -1,0 +1,24 @@
+namespace infuse.suite
+
+priv fn j(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+test "expectations" {
+    assert meets(.Some(j("3")), j("3"))
+    assert !meets(.None, j("3"))
+    assert meets(.None, j(r#"{"exists":false}"#))
+    assert meets(.Some(j(r#""hello""#)), j(r#"{"contains":"ell"}"#))
+    assert meets(.Some(j("5")), j(r#"{"gt":4}"#))
+    assert !meets(.Some(j("5")), j(r#"{"lt":4}"#))
+    assert meets(.Some(j("5")), j(r#"{"not":4}"#))
+}
+
+test "steps are checked before a test is saved" {
+    for (steps, ok) in [
+        (r#"[{"type":"note","text":"Hi"}]"#, true), (r#"[{"type":"note"}]"#, false)
+        (r#"[{"type":"set","values":{"a":1},"always":true}]"#, true)
+        (r#"[{"type":"sql","connection":"c","sql":"select 1","wait_ms":60001}]"#, false)
+    ] {
+        let t = infuse.with(.Null, "steps", infuse.parse_json(steps)?)
+        assert (try check(t)) is .Ok(_) == ok
+    }
+}

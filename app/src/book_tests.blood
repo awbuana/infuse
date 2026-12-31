@@ -1,0 +1,69 @@
+namespace infuse.app
+
+priv fn shelf() -> State {
+    let s = State.new("0")
+    s.section = .Tests
+    s.data = j(r#"{"test":[
+        {"name":"b","body":{"project":"shop","feature":"Orders","steps":[{"type":"set","name":"A","values":{"a":1}},{"type":"sql","name":"S","connection":"shop","sql":"select 1"}]}},
+        {"name":"a","body":{"project":"shop","feature":"Orders","steps":[]}},
+        {"name":"z","body":{"steps":[]}},{"name":"c","body":{"project":"bank","feature":"Pay","steps":[]}}],
+        "request":[{"name":"make","body":{"method":"POST","url":"/x","headers":{"A":"1"}}}],
+        "runs":[{"id":9,"kind":"run","a":"b","b":"2","c":"1"},{"id":7,"kind":"run","a":"b","b":null,"c":"0"}]}"#)
+    s
+}
+
+test "tests are listed by project and feature, loose ones last" {
+    let got = ""
+    for g in shelf().groups() { got.push("${g.project}/${g.feature}:"); for t in g.tests { got.push(t) }; got.push(" ") }
+    assert got == "bank/Pay:c shop/Orders:ab /:z "
+}
+
+test "a run of one step does not change how a test stands" {
+    let s = shelf()
+    assert s.newest_run("b", true) == (7, false)
+    assert s.newest_run("b", false) == (9, true)
+}
+
+test "results show under the steps they belong to, and only while those stay the same" {
+    let s = shelf()
+    s.chosen = "b"
+    s.detail = j(r#"{"id":9,"test":"b","steps":[{"type":"set","name":"A","status":"passed","spec":{"type":"set","name":"A","values":{"a":1}}},{"type":"sql","name":"S","status":"passed","spec":{"type":"sql","name":"S","connection":"shop","sql":"select 2"},"result":{"columns":["n"],"rows":[{"n":2}]}}]}"#)
+    s.fill()
+    assert s.cells.len() == 2 && !s.cells[0].changed && !s.cells[0].done.is_null()
+    assert s.cells[1].changed && s.cells[1].done.is_null() && s.cells[1].rows.is_empty()
+    s.pinned = true
+    s.fill()
+    assert !s.cells[1].changed && s.cells[1].rows.len() == 2 && s.cells[1].code.text() == "select 2"
+}
+
+test "running from the page asks for the whole test, one step or a feature, once" {
+    let s = shelf()
+    s.jobs = []
+    s.update(Msg.Test { name: "b" })
+    s.jobs = []
+    s.update(Msg.RunStep(2))
+    s.update(Msg.RunStep(2))
+    s.update(Msg.RunFeature { project: "shop", feature: "Orders" })
+    assert s.jobs.len() == 2
+    assert s.jobs[0].name == "run_test" && s.jobs[0].args == r#"{"name":"b","step":2}"#
+    assert s.jobs[1].args == r#"{"project":"shop","feature":"Orders"}"#
+}
+
+test "a step that starts from a saved request shows all of it" {
+    let q = shelf().request_of(j(r#"{"type":"request","name":"N","use":"make","url":"/y","expect":{"status":200}}"#))
+    assert q.encode() == r#"{"method":"POST","url":"/y","headers":{"A":"1"}}"#
+}
+
+test "a request copies as curl that a shell reads back exactly" {
+    let c = curl(j(r#"{"method":"post","url":"http://h/x","query":{"q":"a b"},"headers":{"A":"it's"},"body":{"n":1}}"#))
+    assert c.contains("-X POST") && c.contains(r#"'A: it'\''s'"#) && c.contains(r#"--data-raw '{"n":1}'"#) && c.contains("'http://h/x?q=a%20b'")
+}
+
+test "runs from before steps were kept still show what was sent" {
+    let s = shelf()
+    s.chosen = "gone"
+    s.pinned = true
+    s.detail = j(r#"{"id":1,"test":"gone","steps":[{"type":"request","name":"R","status":"passed","result":{"request":{"method":"GET","url":"/old"},"status":200,"body":{"a":1}}},{"type":"sql","name":"Q","status":"passed","result":{"sql":"select 3","connection":"shop","columns":[],"rows":[]}},{"type":"set","name":"V","status":"skipped"}]}"#)
+    s.fill()
+    assert s.cells.len() == 3 && s.cells[0].code.text() == "GET /old" && s.cells[0].out.text().contains("\"a\": 1") && s.cells[1].code.text() == "select 3"
+}

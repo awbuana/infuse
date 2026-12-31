@@ -1,0 +1,126 @@
+namespace infuse
+
+const USAGE: str = """
+    infuse - API client, mocks, Keycloak mock and Postgres client for you and your coding agent
+
+      infuse app                           open the window, with the engine inside (Mac)
+      infuse serve                         run the engine without a window
+      infuse mcp                           MCP server for a coding agent (starts the engine if needed)
+      infuse call TOOL [JSON]              call one tool
+      infuse tools                         list the tools
+      infuse connect NAME URL              save a Postgres connection; the password is read from stdin
+      infuse secret ENVIRONMENT NAME       save a secret variable; the value is read from stdin
+      infuse docs-dir PATH                 choose where write_doc saves pages
+      infuse export FILE / import FILE     back up or load a workspace, without passwords
+
+    INFUSE_HOME, INFUSE_PORT (4180) and INFUSE_MOCK_PORT (4181) change the defaults.
+
+    """
+
+/// Finds or makes the workspace folder.
+pub fn setup() -> Setup needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let home = std.sys.Env.var("INFUSE_HOME") ?? ""
+    if home.is_empty() {
+        let user = std.sys.Env.var("HOME") ?? fail Fail { why: "HOME is not set" }
+        home = std.path.join(user, if std.os.target() is .MacOs { "Library/Application Support/Infuse" } else { ".infuse" })
+    }
+    let there = std.sys.Fs.exists(home) ?? false
+    if !there {
+        std.sys.Fs.make_dir_all(std.path.parent(home) ?? ".") ?? fail Fail { why: "cannot create $home" }
+        std.sys.Fs.create_dir_mode(home, 448) ?? fail Fail { why: "cannot create $home" }
+    }
+    Setup { home, port: port("INFUSE_PORT", 4180)?, mock_port: port("INFUSE_MOCK_PORT", 4181)? }
+}
+
+priv fn port(name: str, other: u16) -> u16 needs { std.sys.Env } fails { Fail } {
+    let raw = std.sys.Env.var(name) ?? return other
+    let n = std.num.parse_u64(raw) ?? fail Fail { why: "$name must be a port number" }
+    if n == 0 || n > 65535 { fail Fail { why: "$name must be a port number" } }
+    n.to_u16()
+}
+
+/// The secret the bridge shows the engine, made on first use.
+pub fn token(s: Setup) -> str needs { std.sys.Fs, std.sys.Random } fails { Fail } {
+    let path = std.path.join(s.home, "token")
+    let old = std.sys.Fs.read_text(path) ?? ""
+    if old.trim().len() >= 32 { return old.trim().clone() }
+    let made = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail Fail { why: "no system randomness" })
+    infuse.store.write_private(path, made)?
+    made
+}
+
+priv fn stdin_line() -> str needs { std.sys.Stdio } fails { Fail } {
+    let raw = std.sys.Stdio.read_all_bytes(65536) ?? fail Fail { why: "cannot read stdin" }
+    std.text.from_utf8_lossy(raw).trim().clone()
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") ?? () }
+
+/// Every command except `app`.
+pub fn command(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, infuse.keychain.Sys, infuse.shots.Camera } fails { Fail } {
+    let verb = if args.is_empty() { "" } else { args[0].clone() }
+    let a = if args.len() > 1 { args[1].clone() } else { "" }
+    let b = if args.len() > 2 { args[2].clone() } else { "" }
+    if verb == "tools" { for t in infuse.tools.list() { say("${t.name}\n    ${t.about}") }; return }
+    if verb.is_empty() || verb == "help" || verb == "--help" { say(USAGE); return }
+    let s = setup()?
+    let net = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(net) } {
+        if verb == "mcp" {
+            let me = std.os.self_path() ?? "infuse"
+            infuse.bridge.run(s, me) catch {
+                mcp.Error { message, .. } => fail Fail { why: message }
+                mcp.stdio.Error { message, .. } => fail Fail { why: message }
+            }
+            return
+        }
+        if verb == "call" {
+            let (ok, text) = infuse.bridge.forward(s, a, if b.is_empty() { "{}" } else { b }) catch { e => fail Fail { why: "$e. Is 'infuse serve' running?" } }
+            if !ok { fail Fail { why: text } }
+            say(text)
+            return
+        }
+        try {
+            provide { sql.sqlite.Open(std.path.join(s.home, "workspace.db"), .{}) } {
+                infuse.store.init()?
+                infuse.store.move_secrets(s)?
+                match verb {
+                    "serve" => {
+                        let t = token(s)?
+                        let ports = infuse.server.open(s) catch { std.sys.IoError { kind, .. } => fail Fail { why: "cannot listen on ports ${s.port} and ${s.mock_port}: $kind" } }
+                        defer infuse.server.Ports.close(move ports)
+                        std.sys.Stdio.eprintln("infuse: tools on 127.0.0.1:${s.port}, mocks on ${s.mock_url()}")
+                        infuse.server.run(s, t, ports) catch { _ => fail Fail { why: "route conflict" } }
+                    }
+                    "connect" if !b.is_empty() => { infuse.db.save_connection(s, a, b, stdin_line()?)?; say("saved connection '$a'") }
+                    "secret" if !b.is_empty() => { infuse.store.set_secret(s, "env:$a:$b", stdin_line()?)?; infuse.store.touch()?; say("saved") }
+                    "docs-dir" if !a.is_empty() => {
+                        let dir = if a.starts_with("/") { a.clone() } else { std.path.join(std.sys.Env.var("PWD") ?? ".", a) }
+                        infuse.store.put("setting", "docs", with(std.json.object().finish(), "dir", jstr(dir)))?
+                        say("pages go to $dir")
+                    }
+                    "export" if !a.is_empty() => {
+                        let text = std.json.format_pretty(infuse.store.export()?.encode()) ?? fail Fail { why: "cannot format the export" }
+                        std.sys.write_text(a, text) ?? fail Fail { why: "cannot write $a" }
+                        say("exported to $a")
+                    }
+                    "import" if !a.is_empty() => {
+                        let n = infuse.store.load_export(parse_json(std.sys.Fs.read_text(a) ?? fail Fail { why: "cannot read $a" })?)?
+                        say("imported $n items")
+                    }
+                    "app" => fail Fail { why: "this build has no window. Build infuse.app.main, or use: infuse serve" }
+                    _ => fail Fail { why: "unknown command. Try: infuse help" }
+                }
+            }
+        } catch {
+            Fail { why } => fail Fail { why }
+            e => fail Fail { why: "cannot open the workspace: $e" }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, infuse.keychain.Sys, infuse.shots.NoCamera } {
+        try { command(std.os.args())?; 0 } catch { Fail { why } => { std.sys.Stdio.eprintln("infuse: $why"); 1 } }
+    }
+}

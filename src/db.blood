@@ -1,0 +1,136 @@
+/// The Postgres client. Each call opens its own connection, so a transaction must fit in one call.
+namespace infuse.db
+
+const MAX_ROWS: u64 = 500
+
+/// Saves a connection from a `postgres://` URL. The password goes to the secret store.
+pub fn save_connection(setup: infuse.Setup, name: str, url: str, password: str) needs { sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    let c = pg.Config.from_url(url) catch { e => fail infuse.Fail { why: describe(e) } }
+    let o = std.json.object()
+    o.push("host", infuse.jstr(c.host))
+    o.push("port", infuse.jnum(c.port.to_u64()))
+    o.push("user", infuse.jstr(c.user))
+    o.push("database", infuse.jstr(c.database))
+    o.push("tls", infuse.jstr(match c.sslmode { .Disable => "disable", .Prefer => "prefer", _ => "verify" }))
+    infuse.store.put("connection", name, o.finish())?
+    infuse.store.set_secret(setup, "conn:$name", if password.is_empty() { c.password } else { password })?
+}
+
+pub fn describe(e: pg.Error) -> str {
+    match e {
+        .Server(s) => {
+            let out = "Postgres ${s.code}: ${s.message}"
+            if !s.detail.is_empty() { out.push(" (${s.detail})") }
+            if !s.hint.is_empty() { out.push(" Hint: ${s.hint}") }
+            out
+        }
+        .Config(m) => "connection settings: $m"
+        .Io(m) => "cannot reach the database: $m"
+        .Protocol(m) => "protocol error: $m"
+        .Auth(m) => "sign-in failed: $m"
+        .Tls(m) => "TLS failed: $m"
+        .Codec(m) => "cannot decode a value: $m"
+        .Closed => "the connection closed"
+        .Unsupported(m) => "unsupported: $m"
+    }
+}
+
+priv fn cell(raw: Option<Vec<u8>>, oid: u32) -> std.json.Value {
+    let .Some(bytes) = raw else { return .Null }
+    let t = std.text.from_utf8_lossy(bytes)
+    if oid == 16 { return .Bool(t == "t") }
+    let typed = oid == 20 || oid == 21 || oid == 23 || oid == 700 || oid == 701 || oid == 114 || oid == 3802
+    if typed {
+        if (try std.json.Value.parse(t)) is .Ok(v) { return v.clone() }
+    }
+    .Str(t)
+}
+
+priv fn result_value(r: pg.QueryResult) -> std.json.Value {
+    let cols: Vec<std.json.Value> = []
+    for f in r.fields { cols.push(infuse.jstr(f.name)) }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..r.rows.len() {
+        if i >= MAX_ROWS { break }
+        let o = std.json.object()
+        for j in 0..r.fields.len() { o.push(r.fields[j].name.clone(), cell(r.rows[i][j], r.fields[j].type_oid)) }
+        rows.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("command", infuse.jstr(r.command_tag))
+    o.push("columns", infuse.list_of(cols))
+    o.push("rows", infuse.list_of(rows))
+    o.push("row_count", infuse.jnum(r.rows.len()))
+    o.push("rows_affected", std.json.Value.from_i64(r.rows_affected))
+    o.push("truncated", infuse.jbool(r.rows.len() > MAX_ROWS))
+    o.finish()
+}
+
+priv fn connect(setup: infuse.Setup, name: str) -> pg.Conn
+    needs { sql.Db, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let c = infuse.store.get("connection", name)?
+    let config = pg.Config {
+        host: infuse.need_text(c, "host")?
+        port: infuse.num_at(c, "port", 5432).to_u16()
+        user: infuse.need_text(c, "user")?
+        password: infuse.store.secret(setup, "conn:$name")?
+        database: infuse.need_text(c, "database")?
+        sslmode: match infuse.text_at(c, "tls", "prefer") { "disable" => .Disable, "prefer" => .Prefer, _ => .VerifyFull }
+        application_name: "infuse"
+    }
+    pg.connect(config) catch { e => fail infuse.Fail { why: "connection '$name': ${describe(e)}" } }
+}
+
+/// Runs `sql` on a saved connection. With `params` it is one prepared statement using $1, $2...
+/// Without, it may hold several statements; the last result is returned. Every call is logged.
+pub fn run(setup: infuse.Setup, name: str, text: str, params: Vec<std.json.Value>) -> std.json.Value
+    needs { sql.Db, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let start = std.sys.Clock.now()
+    let entry = std.json.object()
+    entry.push("connection", infuse.jstr(name))
+    entry.push("sql", infuse.jstr(text))
+    entry.push("params", infuse.list_of(params))
+    let done = entry.finish()
+    let r = try { attempt(setup, name, text, params)? } catch {
+        infuse.Fail { why } => {
+            let _ = infuse.store.log("sql", infuse.with(done, "error", infuse.jstr(why)))?
+            fail infuse.Fail { why }
+        }
+    }
+    let ms = (std.sys.Clock.now() - start) / 1000000
+    done = infuse.with(done, "rows_affected", infuse.at(r, "rows_affected"))
+    done = infuse.with(done, "duration_ms", infuse.jnum(ms))
+    let _ = infuse.store.log("sql", done)?
+    infuse.with(r, "duration_ms", infuse.jnum(ms))
+}
+
+priv fn attempt(setup: infuse.Setup, name: str, text: str, params: Vec<std.json.Value>) -> std.json.Value
+    needs { sql.Db, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let c = connect(setup, name)?
+    defer pg.Conn.close(move c)
+    if params.is_empty() {
+        let rs = c.simple_query(text) catch { e => fail infuse.Fail { why: describe(e) } }
+        if rs.is_empty() { fail infuse.Fail { why: "the SQL is empty" } }
+        result_value(rs[rs.len() - 1])
+    } else {
+        let ps: Vec<pg.Param> = []
+        for p in params { ps.push(if p.is_null() { pg.Param.null() } else { pg.Param.text(infuse.display(p)) }) }
+        let r = c.query(text, ps, 0, .None) catch { e => fail infuse.Fail { why: describe(e) } }
+        result_value(r)
+    }
+}
+
+/// Tables and columns, optionally for one table.
+pub fn schema(setup: infuse.Setup, name: str, table: str) -> std.json.Value
+    needs { sql.Db, std.sys.Fs, infuse.keychain.Sys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { infuse.Fail } {
+    let q = """
+        SELECT c.table_schema || '.' || c.table_name AS "table", c.column_name AS "column", c.data_type AS "type",
+               c.is_nullable = 'YES' AS nullable, c.column_default AS "default",
+               EXISTS (SELECT 1 FROM information_schema.table_constraints t JOIN information_schema.key_column_usage k USING (constraint_schema, constraint_name)
+                       WHERE t.constraint_type = 'PRIMARY KEY' AND k.table_schema = c.table_schema AND k.table_name = c.table_name AND k.column_name = c.column_name) AS primary_key
+        FROM information_schema.columns c
+        WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema') AND ($$1 = '' OR c.table_name = $$1)
+        ORDER BY 1, c.ordinal_position
+        """
+    run(setup, name, q, [infuse.jstr(table)])?
+}

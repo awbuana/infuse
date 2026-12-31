@@ -1,0 +1,128 @@
+/// HTTP mocks: which one answers a call, what it says, and a log of every call.
+namespace infuse.mocks
+
+pub struct Call {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: std.json.Value
+    pub body: std.json.Value
+}
+
+pub struct Answer {
+    pub status: u16
+    pub headers: std.json.Value
+    pub body: std.json.Value
+    pub delay_ms: u64 = 0
+}
+
+/// Checks a mock before saving it, so a mistake shows up now and not as a silent 404.
+pub fn check(m: std.json.Value) fails { infuse.Fail } {
+    let path = infuse.need_text(m, "path")?
+    if !path.starts_with("/") { fail infuse.Fail { why: "'path' must start with /" } }
+    let r = infuse.at(m, "response")
+    if !r.is_object() { fail infuse.Fail { why: "'response' is required, such as {\"status\": 200, \"body\": {}}" } }
+    let status = infuse.num_at(r, "status", 200)
+    if status < 200 || status > 599 { fail infuse.Fail { why: "'response.status' must be from 200 to 599" } }
+    if infuse.num_at(r, "delay_ms", 0) > 60000 { fail infuse.Fail { why: "'response.delay_ms' can be at most 60000" } }
+}
+
+/// Matches `/orders/{id}` against a path; `*` at the end takes the rest. Fills `params`.
+pub fn path_matches(pattern: str, path: str, mut params: std.json.ObjectBuilder) -> bool {
+    let ps = pattern.split("/")
+    let xs = path.split("/")
+    for i in 0..ps.len() {
+        let p = ps[i].clone()
+        if p == "*" && i + 1 == ps.len() { return true }
+        if i >= xs.len() { return false }
+        if p.starts_with("{") && p.ends_with("}") && !xs[i].is_empty() {
+            params.push(p[1..p.len() - 1].clone(), infuse.jstr(xs[i]))
+        } else if p != xs[i] { return false }
+    }
+    ps.len() == xs.len()
+}
+
+/// The request as mocks and responses see it, or `.None` when the mock does not apply.
+pub fn matches(m: std.json.Value, c: Call) -> Option<std.json.Value> {
+    let method = std.text.ascii_upper_str(infuse.text_at(m, "method", "ANY"))
+    if method != "ANY" && method != c.method { return .None }
+    let params = std.json.object()
+    if !path_matches(infuse.text_at(m, "path", ""), c.path, mut params) { return .None }
+    for (k, want) in infuse.members(infuse.at(m, "headers")) {
+        if infuse.text_at(c.headers, std.text.ascii_lower_str(k), "") != infuse.display(want) { return .None }
+    }
+    for (k, want) in infuse.members(infuse.at(m, "body")) {
+        let .Some(got) = infuse.path_get(c.body, k) else { return .None }
+        if !infuse.same(got, want) { return .None }
+    }
+    let o = std.json.object()
+    o.push("path", params.finish())
+    o.push("body", c.body.clone())
+    o.push("headers", c.headers.clone())
+    .Some(o.finish())
+}
+
+/// More conditions win; the newest wins a tie, because mocks arrive newest first.
+priv fn weight(m: std.json.Value) -> u64 {
+    let w = infuse.at(m, "headers").len() + infuse.at(m, "body").len()
+    let path = infuse.text_at(m, "path", "")
+    let wild: u64 = 0
+    for seg in path.split("/") { if seg.starts_with("{") || seg == "*" { wild += 1 } }
+    w * 100 + (50 - std.num.min(wild, 50))
+}
+
+pub fn answer(setup: infuse.Setup, c: Call) -> Answer needs { std.sys.Fs, infuse.keychain.Sys, sql.Db, std.sys.Clock } fails { infuse.Fail } {
+    let best = ""
+    let top: u64 = 0
+    let chosen: std.json.Value = .Null
+    let seen: std.json.Value = .Null
+    for (name, m) in infuse.store.all("mock")? {
+        if matches(m, c) is .Some(req) {
+            let w = weight(m) + 1
+            if w > top { top = w; best = name.clone(); chosen = m.clone(); seen = req.clone() }
+        }
+    }
+    let out = if best.is_empty() {
+        let o = std.json.object()
+        o.push("error", infuse.jstr("no mock matches ${c.method} ${c.path}"))
+        Answer { status: 404, headers: .Null, body: o.finish() }
+    } else {
+        let r = infuse.at(chosen, "response")
+        let vars = std.json.object()
+        vars.push("request", seen)
+        let body = infuse.fill_value(infuse.at(r, "body"), vars.finish())?
+        Answer { status: infuse.num_at(r, "status", 200).to_u16(), headers: infuse.at(r, "headers"), body, delay_ms: infuse.num_at(r, "delay_ms", 0) }
+    }
+    record(setup, c, best, out.status)?
+    out
+}
+
+/// Logs a call with secrets hidden. When the Keychain cannot say what is secret, only the outline is kept.
+pub fn record(setup: infuse.Setup, c: Call, name: str, status: u16) needs { sql.Db, std.sys.Clock, std.sys.Fs, infuse.keychain.Sys } fails { infuse.Fail } {
+    let o = std.json.object()
+    o.push("mock", if name.is_empty() { .Null } else { infuse.jstr(name) })
+    o.push("method", infuse.jstr(c.method))
+    o.push("path", infuse.jstr(c.path))
+    let known = true
+    let secrets = infuse.store.secret_values(setup) catch { infuse.Fail { .. } => { known = false; [] } }
+    o.push("query", if known { infuse.jstr(c.query) } else { infuse.jstr(infuse.MASK) })
+    o.push("headers", if known { c.headers.clone() } else { .Null })
+    o.push("body", if known { c.body.clone() } else { infuse.jstr(infuse.MASK) })
+    o.push("status", infuse.jnum(status.to_u64()))
+    let _ = infuse.store.log("call", infuse.mask(o.finish(), secrets, true))?
+}
+
+/// Logged calls, newest first, optionally for one mock.
+pub fn calls(name: str, limit: u64) -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    let hits: Vec<std.json.Value> = []
+    let total: u64 = 0
+    for e in infuse.store.events("call", 5000)? {
+        if !name.is_empty() && infuse.text_at(e, "mock", "") != name { continue }
+        total += 1
+        if hits.len() < limit { hits.push(e.clone()) }
+    }
+    let o = std.json.object()
+    o.push("count", infuse.jnum(total))
+    o.push("calls", infuse.list_of(hits))
+    o.finish()
+}

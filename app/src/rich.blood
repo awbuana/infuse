@@ -1,0 +1,394 @@
+/// Markdown as rich text: headings, lists, tables, pictures, and code in color. Blood's `ui` draws one
+/// style per text, so lines of mixed text are laid out here word by word.
+namespace infuse.app
+
+/// A stretch of text in one style.
+struct Bit { text: str, bold: bool = false, soft: bool = false, code: bool = false, link: bool = false, color: u32 = 0 }
+
+enum Block {
+    Head { level: u64, bits: Vec<Bit> }
+    Para { bits: Vec<Bit> }
+    Item { depth: u64, mark: str, bits: Vec<Bit> }
+    Quote { bits: Vec<Bit> }
+    Fence { code: Code }
+    Grid { rows: Vec<Vec<Vec<Bit>>> }
+    Rule
+    Picture { words: str, file: str }
+}
+
+/// Where `x` is in `s`, from byte `from` on.
+priv fn seek(s: str, x: str, from: u64) -> Option<u64> { if (try s.find_from(x, from)) is .Ok(i) { .Some(i) } else { .None } }
+
+priv fn letter(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let b = s.byte(at)
+    b >= 128u8 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn mark_at(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let b = s.byte(at)
+    (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
+}
+
+/// The styles inside one line: **bold**, *soft*, `code`, [link](address).
+fn bits_of(s: str) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let now = ""
+    let bold = false
+    let soft = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && mark_at(s, i + 1) { now.push(s[i + 1..i + 2]); i += 2; continue }
+        if b == '`' {
+            // As many backticks close as opened.
+            let n = i
+            while n < s.len() && s.byte(n) == '`' { n += 1 }
+            let fence: str = s[i..n].clone()
+            if seek(s, fence, n) is .Some(end) {
+                if !now.is_empty() { out.push(Bit { text: now.clone(), bold, soft }); now = "" }
+                out.push(Bit { text: s[n..end].trim().clone(), code: true, bold })
+                i = end + fence.len()
+                continue
+            }
+        }
+        if (b == '*' || b == '_') && i + 1 < s.len() && s.byte(i + 1) == b {
+            let pair: str = s[i..i + 2].clone()
+            if bold || seek(s, pair, i + 2) is .Some(_) {
+                if !now.is_empty() { out.push(Bit { text: now.clone(), bold, soft }); now = "" }
+                bold = !bold
+                i += 2
+                continue
+            }
+        }
+        if b == '*' || b == '_' {
+            // An underscore inside a_name is only an underscore.
+            let one: str = s[i..i + 1].clone()
+            let opens = !soft && i + 1 < s.len() && s.byte(i + 1) != ' ' && (i == 0 || !letter(s, i - 1)) && seek(s, one, i + 1) is .Some(_)
+            let shuts = soft && i > 0 && s.byte(i - 1) != ' ' && !letter(s, i + 1)
+            if opens || shuts {
+                if !now.is_empty() { out.push(Bit { text: now.clone(), bold, soft }); now = "" }
+                soft = !soft
+                i += 1
+                continue
+            }
+        }
+        if b == '[' {
+            if seek(s, "](", i) is .Some(mid) {
+                if seek(s, ")", mid) is .Some(end) {
+                    if !now.is_empty() { out.push(Bit { text: now.clone(), bold, soft }); now = "" }
+                    out.push(Bit { text: s[i + 1..mid].clone(), link: true, bold })
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        if b == '&' {
+            let hit = false
+            for (code, plain) in [("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")] {
+                if !hit && s[i..].starts_with(code) { now.push(plain); i += code.len(); hit = true }
+            }
+            if hit { continue }
+        }
+        let next = after(s, i)
+        now.push(s[i..next])
+        i = next
+    }
+    if !now.is_empty() { out.push(Bit { text: now, bold, soft }) }
+    out
+}
+
+priv fn cells_in(line: str) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    let t: str = line.trim().clone()
+    let from: u64 = if t.starts_with("|") { 1 } else { 0 }
+    let i = from
+    while i < t.len() {
+        if t.byte(i) == '\\' { i += 2; continue }
+        if t.byte(i) == '|' { out.push(bits_of(t[from..i].trim())); from = i + 1 }
+        i += 1
+    }
+    if from < t.len() { out.push(bits_of(t[from..].trim())) }
+    out
+}
+
+/// The mark and text of a list item, and how deep it sits.
+priv fn item_of(line: str) -> Option<(u64, str, str)> {
+    let t: str = line.trim().clone()
+    let depth = (line.len() - line.trim_start().len()) / 2
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        let rest: str = t[2..].trim().clone()
+        if rest.starts_with("[ ] ") { return .Some((depth, "☐", rest[4..].clone())) }
+        if rest.starts_with("[x] ") { return .Some((depth, "☑", rest[4..].clone())) }
+        return .Some((depth, "•", rest))
+    }
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) >= '0' && t.byte(n) <= '9' { n += 1 }
+    let dot = t[n..].starts_with(". ")
+    if n > 0 && n < 4 && dot {
+        let mark: str = t[0..n + 1].clone()
+        let rest: str = t[n + 2..].trim().clone()
+        return .Some((depth, mark, rest))
+    }
+    .None
+}
+
+fn lang_of(name: str) -> Lang {
+    match std.text.ascii_lower_str(name) {
+        "json" => .Json, "http" => .Http, "sql" | "postgres" | "postgresql" => .Sql
+        "sh" | "bash" | "shell" | "zsh" | "console" | "curl" => .Shell
+        _ => .Plain
+    }
+}
+
+/// Reads Markdown into blocks.
+fn blocks_of(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let lines: Vec<str> = []
+    let clean = text.replace("\r\n", "\n")
+    for l in clean.split("\n") { lines.push(l.clone()) }
+    let para = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        let t: str = raw.trim().clone()
+        i += 1
+        let starts = t.is_empty() || t.starts_with("```") || t.starts_with("#") || t.starts_with("|") || t.starts_with(">") || t.starts_with("![") || t == "---" || t == "***" || item_of(raw) is .Some(_)
+        if starts && !para.is_empty() { out.push(.Para { bits: bits_of(para) }); para = "" }
+        if t.is_empty() { continue }
+        if t.starts_with("```") {
+            let n: u64 = 0
+            while n < t.len() && t.byte(n) == '`' { n += 1 }
+            let fence: str = t[0..n].clone()
+            let body = ""
+            let first = true
+            while i < lines.len() && !lines[i].trim().starts_with(fence) {
+                if !first { body.push("\n") }
+                first = false
+                body.push(lines[i])
+                i += 1
+            }
+            i += 1
+            out.push(.Fence { code: Code.lit(body, lang_of(t[n..].trim())) })
+            continue
+        }
+        if t.starts_with("#") {
+            let n: u64 = 0
+            while n < t.len() && t.byte(n) == '#' { n += 1 }
+            if n <= 6 && n < t.len() && t.byte(n) == ' ' { out.push(.Head { level: n, bits: bits_of(t[n..].trim()) }); continue }
+        }
+        if t == "---" || t == "***" { out.push(.Rule); continue }
+        if t.starts_with("|") && i < lines.len() && lines[i].trim().starts_with("|") && lines[i].contains("--") {
+            let rows: Vec<Vec<Vec<Bit>>> = [cells_in(t)]
+            i += 1
+            while i < lines.len() && lines[i].trim().starts_with("|") { rows.push(cells_in(lines[i])); i += 1 }
+            out.push(.Grid { rows })
+            continue
+        }
+        if t.starts_with("![") && t.ends_with(")") {
+            if seek(t, "](", 0) is .Some(mid) { out.push(.Picture { words: t[2..mid].clone(), file: t[mid + 2..t.len() - 1].clone() }); continue }
+        }
+        if t.starts_with(">") { out.push(.Quote { bits: bits_of(t[1..].trim()) }); continue }
+        if item_of(raw) is .Some((depth, mark, rest)) {
+            let all = rest.clone()
+            // Its text can go on, indented, on the next lines.
+            while i < lines.len() && lines[i].starts_with("  ") && !lines[i].trim().is_empty() && item_of(lines[i]) is .None { all.push(" "); all.push(lines[i].trim()); i += 1 }
+            out.push(.Item { depth, mark: mark.clone(), bits: bits_of(all) })
+            continue
+        }
+        if !para.is_empty() { para.push(" ") }
+        para.push(t)
+    }
+    if !para.is_empty() { out.push(.Para { bits: bits_of(para) }) }
+    out
+}
+
+/// A piece of a laid out line.
+struct Piece { x: f32, line: u64, w: f32, text: str, bit: u64 }
+
+priv fn Bit.font(b: Bit, size: f32) -> ui.Font {
+    if b.code { ui.Font.sized(size - 1.0, ui.FACE_MONO) } else { ui.Font.sized(size, if b.bold { ui.FACE_SEMIBOLD } else if b.soft { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) }
+}
+
+/// Breaks `bits` into lines no wider than `w`, and says how many there are.
+fn lay(mut v: ui.View<Msg>, bits: Vec<Bit>, w: f32, size: f32) -> (Vec<Piece>, u64) {
+    let out: Vec<Piece> = []
+    let x: f32 = 0.0
+    let line: u64 = 0
+    for n in 0..bits.len() {
+        let b = bits[n]
+        let font = b.font(size)
+        let gap = v.measure_text("a a", font) - v.measure_text("aa", font)
+        let text = b.text.replace("\n", " ")
+        let at: u64 = 0
+        while at < text.len() {
+            let end = text.find_from(" ", at) ?? text.len()
+            let word: str = text[at..end].clone()
+            let long = v.measure_text(word, font)
+            if long > w {
+                // Too long for any line: cut it where the line ends.
+                let all = std.text.char_count(word)
+                let fits = std.num.max((all.to_f32() * w / long * 0.95).to_u64(), 1)
+                end = at + nth(word, fits)
+                word = text[at..end].clone()
+                long = v.measure_text(word, font)
+            }
+            if x > 0.0 && x + long > w { line += 1; x = 0.0 }
+            let space = end < text.len() && text.byte(end) == ' '
+            if space { word.push(" "); end += 1 }
+            let step = long + if space { gap } else { 0.0 }
+            let joined = false
+            if !out.is_empty() {
+                let k = out.len() - 1
+                if out[k].line == line && out[k].bit == n { out[k].text.push(word); out[k].w += step; joined = true }
+            }
+            if !joined { out.push(Piece { x, line, w: step, text: word, bit: n }) }
+            x += step
+            at = end
+        }
+    }
+    (out, line + 1)
+}
+
+fn bits_text(bits: Vec<Bit>) -> str {
+    let out = ""
+    for b in bits { out.push(b.text) }
+    out
+}
+
+priv fn high(size: f32) -> f32 { std.f32.ceil(size * 1.55) }
+
+/// Paints laid out text into the open group, from `x`, `y`. Must come before the group's children.
+priv fn ink_pieces(mut v: ui.View<Msg>, bits: Vec<Bit>, pieces: Vec<Piece>, x: f32, y: f32, size: f32, color: u32) {
+    let lh = high(size)
+    for p in pieces {
+        let b = bits[p.bit]
+        let top = y + p.line.to_f32() * lh
+        if b.code { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + p.x - 3.0, y: top + 1.0, w: p.w + 6.0, h: lh - 2.0 }, fill: rgb(RAISED), radius: 5.0 }) }
+        let c = if b.color != 0 { b.color } else if b.link { BLUE } else if b.code { INK } else if b.bold { INK } else { color }
+        let _ = v.paint_text(p.text, ui.PaintText { at: ui.Rect { x: x + p.x, y: top, w: p.w + 8.0, h: lh }, color: rgb(c), font: b.font(size) })
+    }
+}
+
+/// Text of mixed styles that wraps at `w`.
+fn flow(mut v: ui.View<Msg>, key: str, bits: Vec<Bit>, w: f32, size: f32, color: u32) {
+    let (pieces, lines) = lay(mut v, bits, w, size)
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(lines.to_f32() * high(size)) }) { mut v =>
+        v.describe_label(bits_text(bits))
+        ink_pieces(mut v, bits, pieces, 0.0, 0.0, size, color)
+    }
+}
+
+/// A table that always fits `w`: wide columns give way first, and their text wraps.
+fn grid(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<Vec<Bit>>>, w: f32) {
+    let size: f32 = 12.0
+    let pad: f32 = 10.0
+    let n: u64 = 0
+    for r in rows { n = std.num.max(n, r.len()) }
+    if n == 0 { return }
+    let wide: Vec<f32> = []
+    for i in 0..n {
+        let most: f32 = 20.0
+        for r in rows {
+            if i >= r.len() { continue }
+            let here: f32 = 0.0
+            for b in r[i] { here += v.measure_text(b.text, b.font(size)) }
+            most = std.f32.max(most, here + 2.0)
+        }
+        wide.push(std.f32.ceil(most) + pad * 2.0)
+    }
+    // Take what is missing from the columns that hold more than their share.
+    let room = w - 2.0
+    let all: f32 = 0.0
+    for x in wide { all += x }
+    if all > room {
+        let fair = room / n.to_f32()
+        let small: f32 = 0.0
+        let big: f32 = 0.0
+        for x in wide { if x <= fair { small += x } else { big += x } }
+        for x in mut wide { if x > fair { x = std.f32.floor(x * (room - small) / big) } }
+    }
+    let st = v.style(ui.Style { bg: .Some(rgb(BG)), border_w: 1.0, border: .Some(rgb(LINED)), radius: 10.0, clip_children: true })
+    v.col(key, ui.Box { style: st, w: .Fixed(w) }) { mut v =>
+        for i in 0..rows.len() {
+            let laid: Vec<Vec<Piece>> = []
+            let most: u64 = 1
+            for j in 0..rows[i].len() {
+                let (p, lines) = lay(mut v, rows[i][j], std.f32.max(wide[j] - pad * 2.0, 12.0), size)
+                most = std.num.max(most, lines)
+                laid.push(p.clone())
+            }
+            let h = most.to_f32() * high(size) + 10.0
+            v.row_ix(i, ui.Box { h: .Fixed(h) }) { mut v =>
+                let said = ""
+                if i == 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h }, fill: rgb(0x1a1a1c) }) }
+                if i > 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, fill: rgb(0x202022) }) }
+                let x: f32 = pad
+                for j in 0..laid.len() {
+                    ink_pieces(mut v, rows[i][j], laid[j], x, 5.0, size, if i == 0 { FAINT } else { INK })
+                    if j > 0 { said.push(", ") }
+                    said.push(bits_text(rows[i][j]))
+                    x += wide[j]
+                }
+                v.describe_label(said)
+            }
+        }
+    }
+}
+
+/// How tall a box for `c` is when it shows at most `most` lines.
+fn Code.tall(c: Code, most: u64) -> f32 { std.num.min(c.starts.len(), most).to_f32() * LINE + INSET * 2.0 + 2.0 }
+
+/// Lines of code shown before a box scrolls. Pictures show more, because nobody can scroll them.
+fn State.most(s: State) -> u64 { if s.only.is_empty() { 18 } else { MOST } }
+
+/// Draws the blocks of cell `cell`, `w` wide.
+fn rich(mut v: ui.View<Msg>, s: State, cell: u64, blocks: Vec<Block>, w: f32) {
+    v.col("rich", ui.Box { w: .Fixed(w), gap: 10.0 }) { mut v =>
+        for i in 0..blocks.len() {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                match blocks[i] {
+                    .Head { level, bits } => {
+                        // More room above a heading than below it.
+                        if i > 0 { v.spacer("air", .Fill, .Fixed(if level <= 2 { 14.0 } else { 6.0 })) }
+                        let loud: Vec<Bit> = []
+                        for b in bits { loud.push(Bit { bold: true, ..b.clone() }) }
+                        flow(mut v, "t", loud, w, match level { 1 => 20.0, 2 => 16.0, 3 => 14.0, _ => 13.0 }, INK)
+                    }
+                    .Para { bits } => flow(mut v, "t", bits, w, 13.0, MUTED)
+                    .Item { depth, mark, bits } => {
+                        let left = std.num.min(depth, 6).to_f32() * 18.0
+                        v.row("i", ui.Box {}) { mut v =>
+                            v.spacer("in", .Fixed(left + 4.0), .Fixed(1.0))
+                            flow(mut v, "m", [Bit { text: mark.clone() }], 20.0, 13.0, FAINT)
+                            flow(mut v, "t", bits, w - left - 24.0, 13.0, MUTED)
+                        }
+                    }
+                    .Quote { bits } => v.row("q", ui.Box { gap: 10.0 }) { mut v =>
+                        let (_, lines) = lay(mut v, bits, w - 13.0, 13.0)
+                        let bar = v.style(ui.Style { bg: .Some(rgb(0x3a3a3e)), radius: 1.5 })
+                        v.rect("bar", ui.Box { style: bar, w: .Fixed(3.0), h: .Fixed(lines.to_f32() * high(13.0)) })
+                        flow(mut v, "t", bits, w - 13.0, 13.0, FAINT)
+                    }
+                    .Fence { code: c } => code(mut v, "c", "Code", "", c, s.cw, .Fixed(c.tall(s.most()))) { move event => Msg.Inside { cell, part: i, event: move event } }
+                    .Grid { rows } => grid(mut v, "g", rows, w)
+                    .Rule => { let st = v.style(ui.Style { bg: .Some(rgb(LINED)) }); v.rect("r", ui.Box { style: st, h: .Fixed(1.0) }) }
+                    .Picture { words, file } => {
+                        let drawn = false
+                        for a in s.art {
+                            if a.file != file || a.id.is_none() { continue }
+                            drawn = true
+                            // Pictures are taken at two pixels a point.
+                            let wide = std.f32.min(a.w / 2.0, w)
+                            v.image("p", ui.Size { w: wide, h: wide * a.h / a.w }, a.id)
+                            v.describe_label(words)
+                        }
+                        if !drawn { v.row("none", ui.Box { gap: 6.0, align: .Center }) { mut v => icon(mut v, "i", "photo", 12.0, rgb(FAINT)); line(mut v, "t", "$words ($file)", 12.0, ui.FACE_REGULAR, rgb(FAINT)) } }
+                        else { v.spacer("under", .Fill, .Fixed(4.0)); line(mut v, "w", words, 11.0, ui.FACE_REGULAR, rgb(FAINT)) }
+                    }
+                }
+            }
+        }
+    }
+}

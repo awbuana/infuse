@@ -1,0 +1,43 @@
+/// The Mac Keychain, through the small C file beside this one.
+///
+/// A workspace has one item: service `Infuse`, account its folder. One item, because every request
+/// reads all secrets to mask them, and macOS may ask the person about each item separately.
+namespace infuse.keychain
+
+const SERVICE: str = "Infuse"
+const NOT_FOUND: i32 = -25300
+
+/// Shareable: the C file keeps no state, and the Security framework may be called from any thread.
+pub shareable extern service Sys {
+    fn read(service: [u8], folder: [u8], mut out: [u8], mut len: u64) -> i32 = "infuse_keychain_read"
+    fn write(service: [u8], folder: [u8], value: [u8]) -> i32 = "infuse_keychain_write"
+    fn explain(status: i32, mut out: [u8]) -> u64 = "infuse_keychain_explain"
+}
+
+/// The value saved for a workspace folder. Anything but "not there" is an error, so that a locked Keychain
+/// is never mistaken for an empty one and overwritten.
+pub fn read(folder: str) -> Option<str> needs { Sys } fails { infuse.Fail } {
+    let size: u64 = 16384
+    for _ in 0..4u64 {
+        let room: Vec<u8> = std.Vec.filled(size, 0u8)
+        let len: u64 = 0
+        let status = Sys.read(std.bytes.of_str(SERVICE).view_of(), std.bytes.of_str(folder).view_of(), mut room, mut len)
+        if status == NOT_FOUND { return .None }
+        if status != 0 { fail refused("read", status) }
+        if len <= size { return .Some(std.text.from_utf8_lossy(room[0..len])) }
+        size = len
+    }
+    fail infuse.Fail { why: "the Keychain entry kept changing while it was read" }
+}
+
+pub fn write(folder: str, value: str) needs { Sys } fails { infuse.Fail } {
+    let status = Sys.write(std.bytes.of_str(SERVICE).view_of(), std.bytes.of_str(folder).view_of(), std.bytes.of_str(value).view_of())
+    if status != 0 { fail refused("save to", status) }
+}
+
+priv fn refused(what: str, status: i32) -> infuse.Fail needs { Sys } {
+    let room: Vec<u8> = std.Vec.filled(512, 0u8)
+    let n = Sys.explain(status, mut room)
+    let words = if n == 0 || n > 512 { "" } else { std.text.from_utf8_lossy(room[0..n]) }
+    infuse.Fail { why: "cannot $what the Mac Keychain: $words (code $status)" }
+}

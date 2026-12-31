@@ -1,0 +1,15 @@
+namespace infuse.mocks
+
+priv fn hit(pattern: str, path: str) -> bool {
+    let p = std.json.object()
+    path_matches(pattern, path, mut p)
+}
+
+test "path patterns" {
+    assert hit("/orders", "/orders")
+    assert hit("/orders/{id}", "/orders/7")
+    assert !hit("/orders/{id}", "/orders/")
+    assert !hit("/orders/{id}", "/orders/7/items")
+    assert !hit("/orders", "/orders/7")
+    assert hit("/files/*", "/files/a/b")
+}

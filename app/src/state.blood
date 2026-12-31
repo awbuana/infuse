@@ -1,0 +1,849 @@
+/// What the window knows, and what each action does to it. Nothing here touches the disk, the
+/// network or the screen: work goes out through `jobs` and comes back through `answer`.
+namespace infuse.app
+
+@derive(Copy, Eq, Show)
+enum Section { Requests, Sql, Mocks, Connections, Environments, Tests, Docs, Calls, History }
+
+const SECTIONS: [Section; 9] = [.Requests, .Sql, .Mocks, .Connections, .Environments, .Tests, .Docs, .Calls, .History]
+
+fn Section.ix(s: Section) -> u64 {
+    for i in 0..SECTIONS.len() { if SECTIONS[i] == s { return i } }
+    0
+}
+
+fn Section.title(s: Section) -> str {
+    match s {
+        .Requests => "Requests", .Sql => "SQL", .Mocks => "Mocks", .Connections => "Connections"
+        .Environments => "Environments", .Tests => "Tests", .Docs => "Docs", .Calls => "Mock calls", .History => "History"
+    }
+}
+
+/// The kind of saved item a section edits, or nothing.
+fn Section.kind(s: Section) -> str {
+    match s {
+        .Requests => "request", .Sql => "sql", .Mocks => "mock", .Connections => "connection", .Environments => "environment"
+        _ => ""
+    }
+}
+
+const METHODS: [str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+const MOCK_METHODS: [str; 8] = ["ANY", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+const BODIES: [str; 4] = ["None", "JSON", "Form", "Text"]
+const TLS: [str; 3] = ["disable", "prefer", "verify"]
+
+/// One open editor. What each field, text box and choice holds depends on the section:
+/// - request: name, url, timeout / query, headers, body / method, body type
+/// - sql: parameters / statement
+/// - mock: name, path, status, delay / header match, body match, headers, body / method, body type
+/// - connection: name, host, port, user, database / password / tls
+/// - environment: name, secret name / variables, secret value
+struct Form {
+    section: Section
+    /// The saved name, or empty for something new.
+    name: str = ""
+    fields: Vec<ui.TextField> = []
+    codes: Vec<Code> = []
+    picks: Vec<u64> = []
+    /// The saved body this was filled from.
+    base: std.json.Value = .Null
+    /// The body on its way to the workspace.
+    sent: std.json.Value = .Null
+    touched: bool = false
+    error: str = ""
+    note: str = ""
+    /// The last answer: a response, rows, or tables.
+    out: std.json.Value = .Null
+    view: Code
+    /// 0 is the body, 1 the headers.
+    tab: u64 = 0
+    /// The part of a request on show: body, headers, query, options.
+    part: u64 = 0
+    /// The job this editor waits for.
+    wait: u64 = 0
+}
+
+@derive(Eq, Show)
+struct Job { id: u64, name: str, args: str }
+
+@derive(Copy, Eq)
+enum After { Save, Send, Rows, Tables, Remove, Run, Batch, Event, Page, Fresh, Quiet, Secrets }
+
+struct Wait { id: u64, then: After, section: Section, name: str }
+
+/// Text leaving for the clipboard, or a paste that waits for it.
+enum Clip { Idle, Put { text: str }, Take }
+
+struct State {
+    section: Section = .Requests
+    /// The workspace as the watcher last saw it.
+    data: std.json.Value = .Null
+    /// The open editor: none or one.
+    form: Vec<Form> = []
+    /// Editors left open in other places, unsaved ones included.
+    parked: Vec<Form> = []
+    /// The chosen name in each section.
+    last: Vec<str> = ["", "", "", "", "", "", "", "", ""]
+    /// The chosen run, call or history entry, and its text.
+    event: u64 = 0
+    detail: std.json.Value = .Null
+    view: Code
+    /// The open test or page, its cells and pictures, and the saved body they were made from.
+    chosen: str = ""
+    cells: Vec<Cell> = []
+    art: Vec<Art> = []
+    seen: std.json.Value = .Null
+    /// Whether an earlier run was picked, which stays as it was.
+    pinned: bool = false
+    /// The open feature, when a feature is open instead of a test.
+    on_feature: bool = false
+    project: str = ""
+    feature: str = ""
+    /// Under Tests, 0 lists the tests and 1 their runs.
+    side: u64 = 0
+    /// Where the open test is being moved to.
+    place: Vec<ui.TextField> = [ui.TextField {}, ui.TextField {}]
+    /// The step a picture is about, or 0.
+    step: u64 = 0
+    running: Vec<str> = []
+    /// 0 is everything, 1 requests, 2 SQL.
+    filter: u64 = 0
+    menu: bool = false
+    /// What the list is narrowed to.
+    search: ui.TextField = ui.TextField {}
+    /// What was copied a moment ago: 1 the mocks' address, 2 the text on show.
+    copied: u64 = 0
+    /// The question a dialog is asking, if any.
+    ask: Ask = .Nothing
+    notice: str = ""
+    jobs: Vec<Job> = []
+    waits: Vec<Wait> = []
+    next: u64 = 1
+    clip: Clip = .Idle
+    quit: bool = false
+    /// Width of one fixed-width character.
+    cw: f32 = 7.2246
+    sized: bool = false
+    /// This Mac's distance from UTC.
+    zone: i64 = 0
+    mock_url: str = ""
+    ready: bool = false
+    /// Names of secret variables, as environment/NAME, and whether they are on their way.
+    secrets: Vec<str> = []
+    asking: bool = false
+    /// The one panel a screenshot shows, its size, and whether text was cut to fit. Empty in the real window.
+    only: str = ""
+    w: f32 = 1240.0
+    h: f32 = 800.0
+    cut: bool = false
+}
+
+@derive(Copy, Eq)
+enum Ask { Nothing, Remove, Quit, ClearCalls, Place }
+
+enum Msg {
+    Go(Section)
+    Open { name: str }
+    New
+    Field { ix: u64, change: ui.FieldChange }
+    Typed { ix: u64, event: ui.InputEvent }
+    Read { event: ui.InputEvent }
+    Pick { ix: u64, n: u64 }
+    Menu
+    Tab(u64)
+    Part(u64)
+    Search(ui.FieldChange)
+    Unsearch
+    Find
+    Copy(u64)
+    Uncopy
+    Save
+    Go2
+    Tables
+    Copy2
+    Theirs
+    Activate
+    Forget { name: str }
+    Ask(Ask)
+    Yes
+    Event { kind: str, id: u64 }
+    Test { name: str }
+    Run { name: str }
+    RunStep(u64)
+    Feature { project: str, feature: str }
+    RunFeature { project: str, feature: str }
+    Newest
+    Side(u64)
+    Inside { cell: u64, part: u64, event: ui.InputEvent }
+    CellTab { cell: u64, n: u64 }
+    CopyCell(u64)
+    EditCell(u64)
+    Place { ix: u64, change: ui.FieldChange }
+    Doc { file: str }
+    WriteDoc
+    Refresh
+    Filter(u64)
+    Reuse
+    Hush
+    Close
+}
+
+fn State.new(mock_url: str) -> State { State { view: Code.shown(""), mock_url: mock_url.clone() } }
+
+fn ix_of(xs: [str], x: str) -> u64 {
+    for i in 0..xs.len() { if xs[i] == x { return i } }
+    0
+}
+
+fn field(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+fn State.list(s: State, key: str) -> Vec<std.json.Value> { infuse.items(infuse.at(s.data, key)) }
+
+/// The saved body of an item, or nothing when there is no such item.
+fn State.saved(s: State, kind: str, name: str) -> Option<std.json.Value> {
+    for x in s.list(kind) { if infuse.text_at(x, "name", "") == name { return .Some(infuse.at(x, "body")) } }
+    .None
+}
+
+priv fn with_item(data: std.json.Value, kind: str, name: str, body: std.json.Value) -> std.json.Value {
+    let one = infuse.with(infuse.with(.Null, "name", infuse.jstr(name)), "body", body)
+    let out: Vec<std.json.Value> = [one]
+    for x in infuse.items(infuse.at(data, kind)) { if infuse.text_at(x, "name", "") != name { out.push(x.clone()) } }
+    infuse.with(data, kind, infuse.list_of(out))
+}
+
+/// A saved body without the name a tool puts in it.
+fn bare(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for (k, x) in infuse.members(v) { if k != "name" && k != "mock" { o.push(k, x.clone()) } }
+    o.finish()
+}
+
+fn numeral(v: std.json.Value, key: str) -> str {
+    let x = infuse.at(v, key)
+    if x.is_null() { "" } else { infuse.display(x) }
+}
+
+/// An editor filled from a saved body, or an empty one.
+fn Form.of(section: Section, name: str, v: std.json.Value) -> Form {
+    let f = Form { section, name: name.clone(), base: v.clone(), view: Code.shown("") }
+    match section {
+        .Requests => {
+            let body = infuse.at(v, "body")
+            let kind = if body.is_null() { "none" } else { infuse.text_at(v, "body_type", if body.is_str() { "text" } else { "json" }) }
+            f.fields = [field(name), field(infuse.text_at(v, "url", "")), field(numeral(v, "timeout_ms"))]
+            f.codes = [Code.new(to_lines(infuse.at(v, "query"), " = ")), Code.new(to_lines(infuse.at(v, "headers"), ": "))
+                Code.new(if kind == "form" { to_lines(body, " = ") } else if kind == "json" { pretty(body) } else if body.is_null() { "" } else { infuse.display(body) })]
+            f.picks = [ix_of(METHODS, std.text.ascii_upper_str(infuse.text_at(v, "method", "GET"))), ix_of(["none", "json", "form", "text"], kind)]
+            // Opens on the part that says the most.
+            f.part = if !body.is_null() { 0 } else if f.codes[0].doc.len() > 0 { 2 } else if f.codes[1].doc.len() > 0 { 1 } else if f.picks[0] == 0 { 2 } else { 0 }
+        }
+        .Sql => {
+            f.fields = [field(if infuse.at(v, "params").len() > 0 { infuse.at(v, "params").encode() } else { "" })]
+            f.codes = [Code.sql(infuse.text_at(v, "sql", ""))]
+        }
+        .Mocks => {
+            let r = infuse.at(v, "response")
+            let body = infuse.at(r, "body")
+            f.fields = [field(name), field(infuse.text_at(v, "path", if name.is_empty() { "/" } else { "" })), field(if r.is_null() { "200" } else { numeral(r, "status") }), field(numeral(r, "delay_ms"))]
+            f.codes = [Code.new(to_lines(infuse.at(v, "headers"), ": ")), Code.new(to_lines(infuse.at(v, "body"), " = "))
+                Code.new(to_lines(infuse.at(r, "headers"), ": ")), Code.new(if body.is_null() { "" } else if body.is_str() { infuse.display(body) } else { pretty(body) })]
+            f.picks = [ix_of(MOCK_METHODS, std.text.ascii_upper_str(infuse.text_at(v, "method", "ANY"))), if body.is_str() { 1 } else { 0 }]
+        }
+        .Connections => {
+            f.fields = [field(name), field(infuse.text_at(v, "host", "")), field(if v.is_null() { "5432" } else { numeral(v, "port") }), field(infuse.text_at(v, "user", "")), field(infuse.text_at(v, "database", ""))]
+            f.codes = [Code.secret()]
+            f.picks = [ix_of(TLS, infuse.text_at(v, "tls", "prefer"))]
+        }
+        .Environments => {
+            f.fields = [field(name), field("")]
+            f.codes = [Code.new(to_lines(v, " = ")), Code.secret()]
+        }
+        _ => ()
+    }
+    f
+}
+
+priv fn Form.said(f: Form, i: u64) -> str { f.fields[i].value.trim().clone() }
+
+priv fn whole(text: str, what: str) -> std.json.Value fails { infuse.Fail } {
+    infuse.jnum(std.num.parse_u64(text) ?? fail infuse.Fail { why: "$what must be a whole number" })
+}
+
+/// What the editor holds, as the saved body. Members it does not show stay as they were.
+fn Form.body(f: Form) -> std.json.Value fails { infuse.Fail } {
+    let o = std.json.object().finish()
+    let put = std.json.Value.Null
+    match f.section {
+        .Requests => {
+            o = infuse.with(o, "method", infuse.jstr(METHODS[f.picks[0]]))
+            o = infuse.with(o, "url", infuse.jstr(f.said(1)))
+            if !f.said(2).is_empty() { o = infuse.with(o, "timeout_ms", whole(f.said(2), "The timeout")?) }
+            let q = from_lines(f.codes[0].text(), " = ")?
+            if q.len() > 0 { o = infuse.with(o, "query", q) }
+            let h = from_lines(f.codes[1].text(), ": ")?
+            if h.len() > 0 { o = infuse.with(o, "headers", h) }
+            let text = f.codes[2].text()
+            match f.picks[1] {
+                1 => { put = infuse.parse_json(text) catch { infuse.Fail { why } => fail infuse.Fail { why: "The body is not JSON yet: $why. Put variables inside quotes, such as \"{{id}}\"." } }; o = infuse.with(infuse.with(o, "body", put), "body_type", infuse.jstr("json")) }
+                2 => { put = from_lines(text, " = ")?; o = infuse.with(infuse.with(o, "body", put), "body_type", infuse.jstr("form")) }
+                3 => { o = infuse.with(infuse.with(o, "body", infuse.jstr(text)), "body_type", infuse.jstr("text")) }
+                _ => ()
+            }
+        }
+        .Sql => {
+            o = infuse.with(o, "sql", infuse.jstr(f.codes[0].text()))
+            if !f.said(0).is_empty() {
+                put = infuse.parse_json(f.said(0)) ?? .Null
+                if !put.is_array() { fail infuse.Fail { why: "Parameters must be a JSON list, such as [1, \"paid\"]" } }
+                o = infuse.with(o, "params", put)
+            }
+        }
+        .Mocks => {
+            o = infuse.with(o, "method", infuse.jstr(MOCK_METHODS[f.picks[0]]))
+            o = infuse.with(o, "path", infuse.jstr(f.said(1)))
+            let h = from_lines(f.codes[0].text(), ": ")?
+            if h.len() > 0 { o = infuse.with(o, "headers", h) }
+            let b = from_lines(f.codes[1].text(), " = ")?
+            if b.len() > 0 { o = infuse.with(o, "body", b) }
+            let r = infuse.with(.Null, "status", whole(if f.said(2).is_empty() { "200" } else { f.said(2) }, "The status")?)
+            let rh = from_lines(f.codes[2].text(), ": ")?
+            if rh.len() > 0 { r = infuse.with(r, "headers", rh) }
+            let text = f.codes[3].text()
+            if !text.trim().is_empty() {
+                r = infuse.with(r, "body", if f.picks[1] == 1 { infuse.jstr(text) } else { infuse.parse_json(text) catch { infuse.Fail { why } => fail infuse.Fail { why: "The response body is not JSON yet: $why" } } })
+            }
+            if !f.said(3).is_empty() { r = infuse.with(r, "delay_ms", whole(f.said(3), "The delay")?) }
+            o = infuse.with(o, "response", r)
+        }
+        .Connections => {
+            o = infuse.with(o, "host", infuse.jstr(f.said(1)))
+            o = infuse.with(o, "port", whole(f.said(2), "The port")?)
+            o = infuse.with(o, "user", infuse.jstr(f.said(3)))
+            o = infuse.with(o, "database", infuse.jstr(f.said(4)))
+            o = infuse.with(o, "tls", infuse.jstr(TLS[f.picks[0]]))
+        }
+        .Environments => { o = from_lines(f.codes[0].text(), " = ")? }
+        _ => ()
+    }
+    o
+}
+
+/// Whether the editor changed after its content was sent.
+priv fn Form.moved_on(f: Form) -> bool { if (try f.body()) is .Ok(b) { b != f.sent } else { true } }
+
+/// Whether someone else saved or deleted this item since the editor was filled.
+fn State.stale(s: State, f: Form) -> bool {
+    if f.name.is_empty() || f.section == .Sql || !s.ready { return false }
+    if s.saved(f.section.kind(), f.name) is .Some(v) { return bare(v) != f.base }
+    true
+}
+
+fn State.gone(s: State, f: Form) -> bool { !f.name.is_empty() && s.saved(f.section.kind(), f.name) is .None }
+
+fn State.unsaved(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.form { if f.touched { out.push(f.called()) } }
+    for f in s.parked { if f.touched { out.push(f.called()) } }
+    out
+}
+
+fn Form.called(f: Form) -> str { if f.name.is_empty() { "a new ${f.section.kind()}" } else { f.name.clone() } }
+
+fn State.draft(s: State, section: Section, name: str) -> bool {
+    for f in s.form { if f.touched && f.section == section && f.name == name { return true } }
+    for f in s.parked { if f.touched && f.section == section && f.name == name { return true } }
+    false
+}
+
+priv fn State.park(mut s: State) {
+    for f in std.mem.replace(mut s.form, []) {
+        // A new item nobody typed in is not worth keeping.
+        if !f.name.is_empty() || f.touched { s.parked.push(f.clone()) }
+    }
+    // Forget the oldest editor that holds nothing unsaved.
+    if s.parked.len() > 40 {
+        for i in 0..s.parked.len() { if !s.parked[i].touched && s.parked[i].wait == 0 { let _ = s.parked.remove(i) ?? break; break } }
+    }
+}
+
+fn State.open(mut s: State, section: Section, name: str) {
+    s.park()
+    s.menu = false
+    s.section = section
+    s.last[section.ix()] = name.clone()
+    for i in 0..s.parked.len() {
+        if s.parked[i].section == section && s.parked[i].name == name {
+            s.form = [s.parked.remove(i) ?? return]
+            s.settle()
+            return
+        }
+    }
+    if section == .Sql {
+        s.form = [Form.of(section, name, s.saved("sql", name) ?? .Null)]
+        return
+    }
+    if name.is_empty() { s.form = [Form.of(section, "", .Null)]; return }
+    if s.saved(section.kind(), name) is .Some(v) { s.form = [Form.of(section, name, bare(v))] }
+}
+
+/// Brings the open editor up to date with the workspace, unless it holds unsaved work.
+priv fn State.settle(mut s: State) {
+    if s.form.is_empty() { return }
+    let f = s.form[0].clone()
+    if f.touched || f.wait != 0 || !s.stale(f) { return }
+    if s.saved(f.section.kind(), f.name) is .Some(v) {
+        let made = Form.of(f.section, f.name, bare(v))
+        made.out = f.out.clone()
+        made.tab = f.tab
+        made.part = f.part
+        made.view = Code.shown(f.view.text())
+        s.form = [move made]
+    } else { s.form = [] }
+}
+
+fn State.ask_for(mut s: State, then: After, name: str, args: std.json.Value) -> u64 {
+    let id = s.next
+    s.next += 1
+    let who = if s.form.is_empty() { s.chosen.clone() } else { s.form[0].name.clone() }
+    s.jobs.push(Job { id, name: name.clone(), args: args.encode() })
+    s.waits.push(Wait { id, then, section: s.section, name: who })
+    id
+}
+
+/// Sends the editor's content out as a job, or shows why it cannot.
+priv fn State.submit(mut s: State, then: After) {
+    if s.form.is_empty() { return }
+    let f = s.form[0].clone()
+    if f.wait != 0 { return }
+    let made = try { f.body()? } catch {
+        infuse.Fail { why } => { for f in mut s.form { f.error = why.clone(); f.note = "" }; return }
+    }
+    if then == .Send && f.said(1).is_empty() { for f in mut s.form { f.error = "Type a URL first"; f.note = "" }; return }
+    let args = made.clone()
+    let tool = "send_request"
+    if then == .Rows {
+        tool = "desk.run"
+        args = infuse.with(args, "connection", infuse.jstr(f.name))
+    }
+    if then == .Save {
+        let name = if f.section == .Sql || !f.name.is_empty() { f.name.clone() } else { f.said(0) }
+        if name.is_empty() { for f in mut s.form { f.error = "Give it a name first" }; return }
+        args = infuse.with(infuse.with(infuse.with(.Null, "name", infuse.jstr(name)), "new", infuse.jbool(f.name.is_empty())), "body", made)
+        if f.section == .Connections && f.codes[0].doc.len() > 0 { args = infuse.with(args, "password", infuse.jstr(f.codes[0].text())) }
+        if f.section == .Environments && !f.said(1).is_empty() {
+            if f.codes[1].doc.len() == 0 { for f in mut s.form { f.error = "Type a value for the secret too" }; return }
+            args = infuse.with(infuse.with(args, "secret", infuse.jstr(f.said(1))), "value", infuse.jstr(f.codes[1].text()))
+        }
+        tool = "desk.${f.section.kind()}"
+    }
+    let id = s.ask_for(then, tool, args)
+    for f in mut s.form {
+        f.wait = id
+        f.error = ""
+        f.note = ""
+        f.sent = made.clone()
+    }
+}
+
+/// The open or parked editor that waits for job `id`.
+priv fn State.waiting(mut s: State, id: u64, act: |mut Form| -> ()) {
+    for f in mut s.form { if f.wait == id { act(mut f) } }
+    for f in mut s.parked { if f.wait == id { act(mut f) } }
+}
+
+priv fn State.want_secrets(mut s: State) {
+    if s.section != .Environments || s.asking { return }
+    s.asking = true
+    let _ = s.ask_for(.Secrets, "desk.secrets", std.json.object().finish())
+}
+
+fn State.select_event(mut s: State, kind: str, id: u64) {
+    s.event = id
+    s.detail = .Null
+    s.chosen = ""
+    s.cells = []
+    s.on_feature = false
+    s.view = Code.shown("")
+    let _ = s.ask_for(.Event, "desk.event", infuse.with(infuse.with(.Null, "kind", infuse.jstr(kind)), "id", infuse.jnum(id)))
+}
+
+/// Shows the chosen entry: a run as a notebook, anything else as text.
+fn State.show_detail(mut s: State) {
+    if s.section != .Tests { s.view = Code.shown(readable(bare(s.detail))); return }
+    let name = infuse.text_at(s.detail, "test", "")
+    let (id, _) = s.newest_run(name, false)
+    // The newest run belongs to the test as it is now, an earlier one stays as it was.
+    s.pinned = infuse.num_at(s.detail, "id", 0) < id || s.saved("test", name) is .None
+    s.chosen = name
+    s.seen = s.saved("test", s.chosen) ?? .Null
+    s.fill()
+}
+
+fn Form.show(mut f: Form) {
+    let text = if f.section == .Sql { table(f.out) } else { readable(infuse.at(f.out, if f.tab == 1 { "headers" } else { "body" })) }
+    f.view = Code.shown(text)
+    f.view.head = f.section == .Sql && f.view.starts.len() > 1
+}
+
+/// Takes a finished job's result.
+fn State.answer(mut s: State, id: u64, ok: bool, text: str) {
+    let value = infuse.parse_json(text) ?? .Null
+    // Job 0 is the watcher.
+    if id == 0 {
+        if ok { s.data = value; s.ready = true; s.settle(); s.follow(); s.want_secrets() } else { s.notice = text.clone() }
+        return
+    }
+    let at = s.waits.find_index { w => w.id == id } ?? return
+    let w = s.waits.remove(at) ?? return
+    match w.then {
+        .Save => {
+            s.waiting(id) { mut f =>
+                f.wait = 0
+                if ok {
+                    f.touched = f.moved_on()
+                    f.note = if f.touched { "" } else { "Saved" }
+                    f.base = f.sent.clone()
+                    if f.name.is_empty() { f.name = f.said(0) }
+                    // A saved password or secret leaves the window.
+                    if f.section == .Connections { f.codes[0] = Code.secret() }
+                    if f.section == .Environments { f.codes[1] = Code.secret(); f.fields[1] = field("") }
+                } else { f.error = text.clone() }
+            }
+            if ok {
+                // Until the watcher looks again, so the list does not lag behind the editor.
+                for f in s.form { if f.wait == 0 { let (k, n, b) = (f.section.kind(), f.name.clone(), f.base.clone()); s.data = with_item(s.data, k, n, b) } }
+            }
+            if ok { for f in s.form { s.last[f.section.ix()] = f.name.clone() } }
+        }
+        .Send | .Rows | .Tables => {
+            s.waiting(id) { mut f =>
+                f.wait = 0
+                if ok { f.out = value.clone(); f.error = ""; if w.then == .Rows { f.touched = f.moved_on() }; f.show() } else { f.error = text.clone(); f.out = .Null }
+            }
+        }
+        .Remove => {
+            if ok {
+                if w.section == s.section && s.chosen == w.name { s.chosen = ""; s.detail = .Null; s.cells = []; s.event = 0 }
+                s.parked.retain { f => !(f.section == w.section && f.name == w.name) }
+                if !s.form.is_empty() && s.form[0].section == w.section && s.form[0].name == w.name { s.form = []; s.last[w.section.ix()] = "" }
+            } else { s.notice = text.clone() }
+        }
+        .Run => {
+            let name = w.name.clone()
+            s.running.retain { n => n != name }
+            if !ok { s.notice = text.clone(); return }
+            if s.section == .Tests && s.chosen == infuse.text_at(value, "test", "") && !s.on_feature {
+                s.event = infuse.num_at(value, "id", 0)
+                s.detail = value
+                s.pinned = false
+                s.fill()
+            }
+        }
+        .Batch => {
+            let name = w.name.clone()
+            s.running.retain { n => n != name }
+            if !ok { s.notice = text.clone() }
+        }
+        .Page => {
+            // An answer for a page that is no longer open is late.
+            if s.section != .Docs || s.chosen != w.name { return }
+            if !ok { s.notice = text.clone(); s.detail = infuse.with(.Null, "gone", infuse.jbool(true)); return }
+            s.detail = value
+            s.fill()
+        }
+        .Fresh => {
+            let name = w.name.clone()
+            s.running.retain { n => n != name }
+            if !ok { s.notice = text.clone(); return }
+            // A page written here opens at once.
+            let path = infuse.text_at(value, "path", "")
+            let from = path.rfind("/") ?? return
+            if name == "write" && s.on_feature { let file: str = path[from + 1..].clone(); s.update(Msg.Doc { file }) }
+        }
+        .Event => {
+            if !ok { s.notice = text.clone(); return }
+            if infuse.num_at(value, "id", 0) == s.event { s.detail = value; s.show_detail() }
+        }
+        .Secrets => {
+            s.asking = false
+            if !ok { s.notice = text.clone(); return }
+            s.secrets = []
+            for n in infuse.items(value) { s.secrets.push(infuse.display(n)) }
+        }
+        .Quiet => if !ok { s.notice = text.clone() }
+    }
+}
+
+priv fn State.typed(mut s: State, ix: u64, move e: ui.InputEvent) {
+    let cw = s.cw
+    if s.form.is_empty() || ix >= s.form[0].codes.len() { return }
+    let wish = s.form[0].codes[ix].input(move e, cw)
+    if wish is .Changed | .Cut { .. } { s.form[0].touched = true; s.form[0].note = "" }
+    s.grant(move wish, ix)
+}
+
+priv fn State.grant(mut s: State, move wish: Wish, ix: u64) {
+    match move wish {
+        .Copy { text } => { s.clip = .Put { text } }
+        .Cut { text } => {
+            s.clip = .Put { text }
+            for f in mut s.form { let _ = f.codes[ix].insert("") }
+        }
+        .Paste => { s.clip = .Take }
+        .Go => s.primary()
+        _ => ()
+    }
+}
+
+/// Clipboard text for whichever box asked for it.
+fn State.paste(mut s: State, text: str) {
+    for f in mut s.form {
+        for c in mut f.codes { if c.focus { if c.insert(text) == .Changed { f.touched = true } } }
+    }
+}
+
+/// Command-Return: send, run, or save, whichever the section is about.
+priv fn State.primary(mut s: State) {
+    match s.section {
+        .Requests => s.submit(.Send)
+        .Sql => s.submit(.Rows)
+        .Tests => if s.on_feature { let (p, f) = (s.project.clone(), s.feature.clone()); s.start_feature(p, f) } else if !s.chosen.is_empty() { let n = s.chosen.clone(); s.start(n, 0) }
+        .Docs => s.refresh()
+        _ => s.submit(.Save)
+    }
+}
+
+fn State.is_running(s: State, name: str) -> bool {
+    for n in s.running { if n == name { return true } }
+    false
+}
+
+/// Whether the list's filter lets `text` through.
+fn State.finds(s: State, text: str) -> bool {
+    std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(s.search.value.trim().clone()))
+}
+
+/// Starts a job that `running` lists under `key` until it is back.
+priv fn State.begin(mut s: State, key: str, then: After, tool: str, args: std.json.Value) {
+    if s.is_running(key) { return }
+    s.running.push(key.clone())
+    let id = s.ask_for(then, tool, args)
+    for w in mut s.waits { if w.id == id { w.name = key.clone() } }
+}
+
+/// Runs a test, or with `at` only that step of it.
+fn State.start(mut s: State, name: str, at: u64) {
+    let args = infuse.with(.Null, "name", infuse.jstr(name))
+    if at == 0 { s.begin(name, .Run, "run_test", args) } else { s.begin(step_key(name, at), .Run, "run_test", infuse.with(args, "step", infuse.jnum(at))) }
+}
+
+priv fn filed(project: str, feature: str) -> std.json.Value { infuse.with(infuse.with(.Null, "project", infuse.jstr(project)), "feature", infuse.jstr(feature)) }
+
+fn State.start_feature(mut s: State, project: str, feature: str) { s.begin(feature_key(project, feature), .Batch, "run_test", filed(project, feature)) }
+
+/// Runs the open page's tests again and writes it anew.
+fn State.refresh(mut s: State) {
+    if s.chosen.is_empty() || (infuse.at(s.detail, "test").is_null() && infuse.text_at(s.detail, "feature", "").is_empty() && infuse.text_at(s.detail, "project", "").is_empty()) { return }
+    let file = s.chosen.clone()
+    s.begin(file, .Fresh, "desk.refresh", infuse.with(.Null, "name", infuse.jstr(file)))
+}
+
+/// Opens a logged or run request or statement in its editor.
+priv fn State.reuse(mut s: State, d: std.json.Value) {
+    if infuse.at(d, "sql").is_null() {
+        s.open(.Requests, "")
+        s.form = [Form.of(.Requests, "", bare(d))]
+    } else {
+        let to = infuse.text_at(d, "connection", "")
+        s.open(.Sql, to)
+        let made = Form.of(.Sql, to, d)
+        for f in mut s.form {
+            // Typed over what was there, so undo brings it back.
+            f.codes[0].sel = ui.doc.Selection { anchor: 0, caret: f.codes[0].doc.len() }
+            let _ = f.codes[0].insert(made.codes[0].text())
+            f.fields[0] = field(made.fields[0].value)
+        }
+    }
+    for f in mut s.form {
+        f.touched = true
+        if infuse.display(d).contains(infuse.MASK) { f.note = "Hidden values came back as ${infuse.MASK}: put the real ones in before you send" }
+    }
+}
+
+fn State.update(mut s: State, move msg: Msg) {
+    // Doing anything else closes the open menu.
+    let open = s.menu
+    s.menu = false
+    match move msg {
+        .Go(to) => {
+            if to == s.section { return }
+            let back = s.last[to.ix()].clone()
+            s.park()
+            s.section = to
+            s.search = ui.TextField {}
+            s.event = 0
+            s.chosen = ""
+            s.detail = .Null
+            s.cells = []
+            s.on_feature = false
+            if !back.is_empty() { if to == .Docs { s.open_doc(back) } else if to == .Tests { s.open_test(back) } else { s.open(to, back) } }
+            s.want_secrets()
+        }
+        .Open { name } => { let here = s.section; s.open(here, name) }
+        .New => if s.section != .Sql && !s.section.kind().is_empty() { let here = s.section; s.open(here, "") }
+        .Field { ix, change } => {
+            for f in mut s.form {
+                let rev = f.fields[ix].rev
+                let _ = f.fields[ix].apply_change(change)
+                if f.fields[ix].rev != rev { f.touched = true; f.note = "" }
+            }
+        }
+        .Typed { ix, event } => s.typed(ix, move event)
+        .Read { event } => {
+            let cw = s.cw
+            let wish = if s.form.is_empty() { s.view.input(move event, cw) } else { s.form[0].view.input(move event, cw) }
+            if move wish is .Copy { text } { s.clip = .Put { text } }
+        }
+        .Pick { ix, n } => {
+            s.menu = false
+            for f in mut s.form { if f.picks[ix] != n { f.picks[ix] = n; f.touched = true; f.note = "" } }
+        }
+        .Menu => { s.menu = !open }
+        .Part(n) => { for f in mut s.form { f.part = n } }
+        .Search(change) => { let _ = s.search.apply_change(change) }
+        .Unsearch => { s.search = ui.TextField {} }
+        .Find => ()
+        .Copy(what) => {
+            s.copied = what
+            s.clip = .Put { text: if what == 1 { s.mock_url.clone() } else if s.form.is_empty() { s.view.text() } else { s.form[0].view.text() } }
+        }
+        .Uncopy => { s.copied = 0 }
+        .Tab(n) => { for f in mut s.form { f.tab = n; f.show() } }
+        .Save => if !s.section.kind().is_empty() { s.submit(.Save) }
+        // A question on screen comes first.
+        .Go2 => if s.ask == .Nothing { s.primary() }
+        .Tables => {
+            if s.form.is_empty() { return }
+            let f = s.form[0].clone()
+            if f.wait != 0 { return }
+            let id = s.ask_for(.Tables, "db_schema", infuse.with(.Null, "connection", infuse.jstr(f.name)))
+            for f in mut s.form { f.wait = id; f.error = "" }
+        }
+        .Copy2 => {
+            if s.form.is_empty() { return }
+            let f = s.form[0].clone()
+            let made = try { f.body()? } catch { infuse.Fail { why } => { for f in mut s.form { f.error = why.clone() }; return } }
+            let fresh = Form.of(f.section, "", made)
+            fresh.fields[0] = field("${f.name} copy")
+            fresh.touched = true
+            s.park()
+            s.form = [move fresh]
+        }
+        .Theirs => {
+            for f in mut s.form { f.touched = false; f.error = "" }
+            s.settle()
+        }
+        .Activate => {
+            if s.form.is_empty() { return }
+            let f = s.form[0].clone()
+            let args = infuse.with(infuse.with(.Null, "name", infuse.jstr(f.name)), "activate", infuse.jbool(true))
+            let _ = s.ask_for(.Quiet, "set_environment", args)
+        }
+        .Forget { name } => {
+            if s.form.is_empty() { return }
+            let f = s.form[0].clone()
+            // Only the secret goes: unsaved variables in the editor stay unsaved.
+            let args = infuse.with(infuse.with(infuse.with(.Null, "name", infuse.jstr(f.name)), "body", f.base), "forget", infuse.jstr(name))
+            let _ = s.ask_for(.Quiet, "desk.environment", args)
+        }
+        .Ask(what) => {
+            s.ask = what
+            if what == .Place { let b = s.saved("test", s.chosen) ?? .Null; s.place = [field(infuse.text_at(b, "project", "")), field(infuse.text_at(b, "feature", ""))] }
+        }
+        .Yes => {
+            let what = s.ask
+            s.ask = .Nothing
+            match what {
+                .Remove => {
+                    if s.section == .Tests || s.section == .Docs {
+                        let (kind, name) = (if s.section == .Tests { "test" } else { "doc" }, s.chosen.clone())
+                        let id = s.ask_for(.Remove, "desk.remove", infuse.with(infuse.with(.Null, "kind", infuse.jstr(kind)), "name", infuse.jstr(name)))
+                        for w in mut s.waits { if w.id == id { w.name = name.clone() } }
+                        return
+                    }
+                    if s.form.is_empty() { return }
+                    let f = s.form[0].clone()
+                    let _ = s.ask_for(.Remove, "desk.remove", infuse.with(infuse.with(.Null, "kind", infuse.jstr(f.section.kind())), "name", infuse.jstr(f.name)))
+                }
+                .ClearCalls => { s.event = 0; s.detail = .Null; let _ = s.ask_for(.Quiet, "reset_mocks", std.json.object().finish()) }
+                .Quit => { s.quit = true }
+                .Place => {
+                    let args = infuse.with(filed(s.place[0].value, s.place[1].value), "name", infuse.jstr(s.chosen))
+                    let _ = s.ask_for(.Quiet, "desk.place", args)
+                }
+                .Nothing => ()
+            }
+        }
+        .Event { kind, id } => s.select_event(kind, id)
+        .Test { name } => { s.last[Section.Tests.ix()] = name.clone(); s.section = .Tests; s.open_test(name) }
+        .Run { name } => {
+            // Watch it where it is open, or open it.
+            if s.chosen != name || s.pinned || s.on_feature { s.last[Section.Tests.ix()] = name.clone(); s.open_test(name) }
+            s.start(name, 0)
+        }
+        .RunStep(at) => { let n = s.chosen.clone(); s.start(n, at) }
+        .Feature { project, feature } => {
+            s.section = .Tests
+            s.on_feature = true
+            s.project = project
+            s.feature = feature
+            s.chosen = ""
+            s.event = 0
+            s.detail = .Null
+            s.cells = []
+            if s.page_of(s.project, s.feature) is .Some((_, b)) { let words = infuse.text_at(b, "text", ""); if !words.is_empty() { s.cells = [note_cell(words)] } }
+        }
+        .RunFeature { project, feature } => s.start_feature(project, feature)
+        .Newest => { let n = s.chosen.clone(); s.open_test(n) }
+        .Side(n) => { s.side = n }
+        .Inside { cell, part, event } => {
+            let cw = s.cw
+            if cell >= s.cells.len() { return }
+            let wish = Wish.Nothing
+            if s.cells[cell].blocks.is_empty() {
+                wish = if part == 0 { s.cells[cell].code.input(move event, cw) } else { s.cells[cell].out.input(move event, cw) }
+            } else if part < s.cells[cell].blocks.len() {
+                if s.cells[cell].blocks[part] is .Fence { code } {
+                    let c = code.clone()
+                    wish = c.input(move event, cw)
+                    s.cells[cell].blocks[part] = .Fence { code: c }
+                }
+            }
+            if move wish is .Copy { text } { s.clip = .Put { text } }
+        }
+        .CellTab { cell, n } => if cell < s.cells.len() { s.cells[cell].tab = n; s.cells[cell].show() }
+        .CopyCell(i) => if i < s.cells.len() { let text = s.cells[i].taken(s); s.clip = .Put { text }; s.copied = 10 + i }
+        .EditCell(i) => {
+            if i >= s.cells.len() { return }
+            let c = s.cells[i].clone()
+            let sent = infuse.at(infuse.at(c.done, "result"), "request")
+            s.reuse(if c.kind == "sql" { c.spec.clone() } else if sent.is_null() { s.request_of(c.spec) } else { sent })
+        }
+        .Place { ix, change } => { let _ = s.place[ix].apply_change(change) }
+        .Doc { file } => { s.last[Section.Docs.ix()] = file.clone(); s.section = .Docs; s.on_feature = false; s.open_doc(file) }
+        .WriteDoc => {
+            let args = infuse.with(filed(s.project, s.feature), "title", infuse.jstr(if s.feature.is_empty() { s.project.clone() } else { s.feature.clone() }))
+            s.begin("write", .Fresh, "write_doc", args)
+        }
+        .Refresh => s.refresh()
+        .Filter(n) => { s.filter = n }
+        .Reuse => { let d = s.detail.clone(); s.reuse(d) }
+        .Hush => { s.notice = "" }
+        .Close => { if s.unsaved().is_empty() { s.quit = true } else { s.ask = .Quit } }
+    }
+}

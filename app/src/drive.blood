@@ -1,0 +1,106 @@
+/// `infuse drive`: the same window without a screen, driven by lines on stdin. For tests:
+///   click X Y [COUNT] | drag X Y X Y | scroll X Y LINES | text WORDS | key NAME [cmd shift opt]
+///   quit | wait MS | shot FILE.png | size W H, as the first line
+/// It works on the workspace in INFUSE_HOME and opens no ports.
+namespace infuse.app.drive
+
+priv fn key_code(name: str) -> i32 {
+    match name {
+        "enter" => ui.engine.HOST_KEY_ENTER, "tab" => ui.engine.HOST_KEY_TAB, "escape" => ui.engine.HOST_KEY_ESCAPE
+        "backspace" => ui.engine.HOST_KEY_BACKSPACE, "delete" => ui.engine.HOST_KEY_DELETE
+        "up" => ui.engine.HOST_KEY_UP, "down" => ui.engine.HOST_KEY_DOWN, "left" => ui.engine.HOST_KEY_LEFT, "right" => ui.engine.HOST_KEY_RIGHT
+        "home" => ui.engine.HOST_KEY_HOME, "end" => ui.engine.HOST_KEY_END
+        _ => name.byte(0).to_i32()
+    }
+}
+
+/// Argument `i` in sixteenths of a point.
+priv fn num(words: Vec<str>, i: u64) -> i32 { if i < words.len() { ((std.num.parse_f64(words[i]) ?? 0.0) * 16.0).to_i32() } else { 0 } }
+
+priv fn post(sh: ui.Window, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } { let _ = sh.post_event(kind, mods, a, b) }
+
+priv fn send(sh: ui.Window, words: Vec<str>, line: str) needs { ui.WindowHost } {
+    match words[0] {
+        "click" => {
+            post(sh, ui.engine.EV_MOVE, 0, num(words, 1), num(words, 2))
+            for _ in 0..(if words.len() > 3 { std.num.parse_u64(words[3]) ?? 1 } else { 1 }) { post(sh, ui.engine.EV_DOWN, 0, num(words, 1), num(words, 2)); post(sh, ui.engine.EV_UP, 0, num(words, 1), num(words, 2)) }
+        }
+        "drag" => { post(sh, ui.engine.EV_DOWN, 0, num(words, 1), num(words, 2)); post(sh, ui.engine.EV_MOVE, 0, num(words, 3), num(words, 4)); post(sh, ui.engine.EV_UP, 0, num(words, 3), num(words, 4)) }
+        "scroll" => { post(sh, ui.engine.EV_MOVE, 0, num(words, 1), num(words, 2)); post(sh, ui.engine.EV_SCROLL, 0, 0, 0 - num(words, 3)) }
+        "text" => for c in line[5..].chars() { post(sh, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+        "key" => {
+            let mods: u32 = 0
+            for w in words { if w == "cmd" { mods = mods | 1 }; if w == "shift" { mods = mods | 2 }; if w == "opt" { mods = mods | 4 } }
+            post(sh, ui.engine.EV_KEY, mods, key_code(words[1]), 0)
+        }
+        "quit" => post(sh, ui.engine.EV_QUIT, 0, 0, 0)
+        _ => ()
+    }
+}
+
+priv fn play(setup: infuse.Setup, lines: Vec<str>, jobs: std.sync.Channel<infuse.app.Job>, replies: std.sync.Channel<infuse.app.Reply>, peek: std.sync.Shared<std.sync.Mutex<infuse.app.booth.Peek>>) -> bool
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let r = ui.app.Runner.open_headless<infuse.app.Win, infuse.app.Msg>()
+    r.set_idle_wait_ms(5)
+    let s = infuse.app.State.new(setup.mock_url())
+    let at: u64 = 0
+    if lines[0].starts_with("size ") {
+        let n = lines[0].split(" ")
+        if n.len() == 3 { s.w = (std.num.parse_f64(n[1]) ?? 1240.0).to_f32(); s.h = (std.num.parse_f64(n[2]) ?? 800.0).to_f32() }
+        at = 1
+    }
+    // Turns, and a time, to let pass before the next line.
+    let rest: u64 = 100
+    let until: u64 = 0
+    let good = true
+    while r.next(mut s, infuse.app.shell, infuse.app.draw, infuse.app.act) && !s.quit {
+        infuse.app.between(mut r, mut s, jobs, replies, peek)
+        std.sys.Clock.sleep(std.time.millis(2))
+        // Without a screen, only a new drawing moves an animation on.
+        if rest > 0 || std.sys.Clock.now() < until { if rest > 0 { rest -= 1 }; r.invalidate(.Main); continue }
+        if at >= lines.len() { break }
+        let line = lines[at].clone()
+        at += 1
+        let words: Vec<str> = []
+        for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.is_empty() { continue }
+        rest = 6
+        if words[0] == "wait" { until = std.sys.Clock.now() + (std.num.parse_u64(words[1]) ?? 0) * 1000000; continue }
+        if words[0] == "shot" {
+            let png: Option<Vec<u8>> = .None
+            let _ = r.with_window(.Main) { mut w => png = infuse.app.booth.capture(w, false) }
+            let ok = if png is .Some(b) { (try std.sys.Fs.write_atomic(words[1], b.view_of())) is .Ok(_) } else { false }
+            if !ok { std.sys.Stdio.eprintln("no picture for ${words[1]}"); good = false }
+            continue
+        }
+        let _ = r.with_window(.Main) { mut w => send(w, words, line) }
+    }
+    r.close()
+    good
+}
+
+fn go(peek: std.sync.Shared<std.sync.Mutex<infuse.app.booth.Peek>>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, infuse.keychain.Sys, ui.WindowHost, infuse.shots.Camera } fails { infuse.Fail } {
+    let s = infuse.setup()?
+    let raw = std.sys.Stdio.read_all_bytes(1048576) ?? fail infuse.Fail { why: "cannot read stdin" }
+    let lines: Vec<str> = []
+    for l in std.text.from_utf8_lossy(raw).split("\n") { lines.push(l.clone()) }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            provide { sql.sqlite.Open(std.path.join(s.home, "workspace.db"), .{}) } {
+                infuse.store.init()?
+                let jobs = std.sync.Channel.new<infuse.app.Job>(0)
+                let replies = std.sync.Channel.new<infuse.app.Reply>(0)
+                scope {
+                    let w1 = fork { infuse.app.work(s, jobs, replies) }
+                    let watcher = fork { infuse.app.watch(replies) }
+                    let good = play(s, lines, jobs, replies, peek)
+                    std.os.exit(if good { 0 } else { 1 })
+                    std.tasks.Task.cancel(move w1)
+                    std.tasks.Task.cancel(move watcher)
+                }
+                std.sync.Channel.release(move jobs)
+                std.sync.Channel.release(move replies)
+            }
+        } catch { infuse.Fail { why } => fail infuse.Fail { why }, e => fail infuse.Fail { why: "cannot open the workspace: $e" } }
+    }
+}

@@ -1,0 +1,143 @@
+/// The `screenshot` tool. It gathers what a picture shows, masks it, and only then hands it to the
+/// camera, which draws from that and nothing else.
+namespace infuse.shots
+
+pub struct Picture {
+    pub png: Vec<u8>
+    /// Whether something was too long to fit.
+    pub cut: bool
+}
+
+/// Whatever can draw: the Mac app has one, the bare engine has none.
+pub shareable service Camera {
+    /// What the open window shows, as `{section, name, kind, id, step, tab, filter, out}`, or nothing.
+    fn showing() -> str fails { infuse.Fail }
+    fn shoot(scene: str) -> Picture fails { infuse.Fail }
+}
+
+const NO_WINDOW: str = "this build cannot draw. Screenshots need the Infuse Mac app"
+
+pub layer NoCamera: Camera {
+    fn showing() -> str fails { infuse.Fail } { fail infuse.Fail { why: NO_WINDOW } }
+    fn shoot(_scene: str) -> Picture fails { infuse.Fail } { fail infuse.Fail { why: NO_WINDOW } }
+}
+
+const PANELS: [str; 6] = ["window", "request", "response", "db", "mocks", "run"]
+
+/// The newest run that holds a finished step of `kind`, or run `id`.
+priv fn find_run(id: u64, kind: str) -> std.json.Value needs { sql.Db } fails { infuse.Fail } {
+    if id > 0 { return infuse.store.event("run", id)? }
+    for r in infuse.store.events("run", 20)? {
+        if kind.is_empty() { return r.clone() }
+        for s in infuse.items(infuse.at(r, "steps")) { if infuse.text_at(s, "type", "") == kind && !infuse.at(s, "result").is_null() { return r.clone() } }
+    }
+    if kind == "sql" { fail infuse.Fail { why: "there are no rows to show: only test runs keep them. Run a test with a sql step first" } }
+    fail infuse.Fail { why: "there is no test run to show yet" }
+}
+
+/// The step to show, counted from 0: number `n`, or the last finished one of `kind`.
+priv fn find_step(run: std.json.Value, n: u64, kind: str) -> u64 fails { infuse.Fail } {
+    let steps = infuse.items(infuse.at(run, "steps"))
+    let id = infuse.num_at(run, "id", 0)
+    if n > 0 {
+        if n > steps.len() { fail infuse.Fail { why: "run $id has only ${steps.len()} steps" } }
+        let s = steps[n - 1]
+        if infuse.text_at(s, "type", "") != kind || infuse.at(s, "result").is_null() { fail infuse.Fail { why: "step $n of run $id is not a finished $kind step" } }
+        return n - 1
+    }
+    let found: Option<u64> = .None
+    for i in 0..steps.len() { if infuse.text_at(steps[i], "type", "") == kind && !infuse.at(steps[i], "result").is_null() { found = .Some(i) } }
+    found ?? fail infuse.Fail { why: "run $id has no finished $kind step" }
+}
+
+/// The scene for `panel`, not masked yet, and a few words on what it shows.
+priv fn scene(setup: infuse.Setup, panel: str, a: std.json.Value) -> (std.json.Value, str) needs { sql.Db, std.sys.Fs, infuse.keychain.Sys, Camera } fails { infuse.Fail } {
+    let name = infuse.text_at(a, "name", "")
+    let id = infuse.num_at(a, "run_id", 0)
+    let n = infuse.num_at(a, "step", 0)
+    let out = infuse.with(.Null, "panel", infuse.jstr(panel))
+    let about = ""
+    match panel {
+        "request" if !name.is_empty() => {
+            out = infuse.with(infuse.with(out, "name", infuse.jstr(name)), "body", infuse.store.get("request", name)?)
+            about = "saved request '$name'"
+        }
+        "request" | "response" => {
+            let r: std.json.Value = .Null
+            if id > 0 {
+                let run = find_run(id, "request")?
+                let i = find_step(run, n, "request")?
+                let step = infuse.items(infuse.at(run, "steps"))[i].clone()
+                r = infuse.at(step, "result")
+                about = "step ${i + 1} of run $id, ${infuse.text_at(step, "name", "")}"
+            } else {
+                // The log keeps the answer inside the request; a step keeps the request inside the answer.
+                let all = infuse.store.events("request", 1)?
+                if all.is_empty() { fail infuse.Fail { why: "no request was sent yet" } }
+                let e = all[0].clone()
+                r = infuse.with(infuse.at(e, "response"), "request", e)
+                if infuse.at(e, "response").is_null() { r = infuse.with(r, "error", infuse.at(e, "error")) }
+                about = "the newest request in History"
+            }
+            out = infuse.with(infuse.with(out, "body", infuse.at(r, "request")), "out", r)
+        }
+        "db" => {
+            let run = find_run(id, "sql")?
+            let i = find_step(run, n, "sql")?
+            let step = infuse.items(infuse.at(run, "steps"))[i].clone()
+            let r = infuse.at(step, "result")
+            let link = infuse.text_at(r, "connection", "")
+            out = infuse.with(infuse.with(infuse.with(out, "name", infuse.jstr(link)), "body", r), "out", r)
+            about = "step ${i + 1} of run ${infuse.num_at(run, "id", 0)}, ${infuse.text_at(step, "name", "")}"
+        }
+        "mocks" => {
+            if !name.is_empty() { out = infuse.with(infuse.with(out, "name", infuse.jstr(name)), "body", infuse.store.get("mock", name)?) }
+            about = if name.is_empty() { "all mocks and the newest calls" } else { "mock '$name'" }
+        }
+        "run" => {
+            let run = find_run(id, "")?
+            let steps = infuse.items(infuse.at(run, "steps"))
+            if n > steps.len() { fail infuse.Fail { why: "run ${infuse.num_at(run, "id", 0)} has only ${steps.len()} steps" } }
+            out = infuse.with(infuse.with(out, "body", run), "step", infuse.jnum(n))
+            about = "run ${infuse.num_at(run, "id", 0)} of '${infuse.text_at(run, "test", "")}'"
+        }
+        _ => {
+            let now = infuse.parse_json(Camera.showing()?) ?? .Null
+            for (k, v) in infuse.members(now) { out = infuse.with(out, k, v) }
+            let event = infuse.num_at(now, "id", 0)
+            if event > 0 { out = infuse.with(out, "body", infuse.store.event(infuse.text_at(now, "kind", ""), event)?) }
+            if infuse.text_at(now, "section", "") == "Docs" && !infuse.text_at(now, "name", "").is_empty() { out = infuse.with(out, "doc", infuse.docs.read(infuse.text_at(now, "name", ""))?) }
+            let names: Vec<std.json.Value> = []
+            if infuse.text_at(now, "section", "") == "Environments" { for x in infuse.store.secret_names(setup)? { names.push(infuse.jstr(x)) } }
+            out = infuse.with(out, "secrets", infuse.list_of(names))
+            about = "the window's ${infuse.text_at(now, "section", "Requests")} section, without unsaved changes"
+        }
+    }
+    (infuse.with(infuse.with(out, "mock_url", infuse.jstr(setup.mock_url())), "data", infuse.desk.picture()?), about)
+}
+
+/// {panel?, name?, run_id?, step?, file?}
+pub fn take(setup: infuse.Setup, a: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Fs, infuse.keychain.Sys, Camera } fails { infuse.Fail } {
+    let dir = infuse.docs.folder()?
+    let panel = infuse.text_at(a, "panel", "window")
+    let known = false
+    for p in PANELS { if p == panel { known = true } }
+    if !known { fail infuse.Fail { why: "unknown panel '$panel'. Use window, request, response, db, mocks or run" } }
+    let (raw, about) = scene(setup, panel, a)?
+    // Everything drawn comes out of this one masked value.
+    let secrets = infuse.store.secret_values(setup)?
+    let made = Camera.shoot(infuse.mask(raw, secrets, true).encode())?
+    let plain = infuse.text_at(a, "file", "infuse $panel ${infuse.text_at(a, "name", "")}")
+    if plain.ends_with(".png") { plain = plain[0..plain.len() - 4].clone() }
+    // A name can hold a secret too.
+    let file = "${infuse.docs.file_name(infuse.hide(plain, secrets))}.png"
+    std.sys.Fs.make_dir_all(dir) ?? fail infuse.Fail { why: "cannot create $dir" }
+    let path = std.path.join(dir, file)
+    std.sys.Fs.write_atomic(path, made.png.view_of()) ?? fail infuse.Fail { why: "cannot write $path" }
+    let o = std.json.object()
+    o.push("file", infuse.jstr(file))
+    o.push("path", infuse.jstr(path))
+    o.push("shows", infuse.jstr(infuse.hide(about, secrets)))
+    if made.cut { o.push("note", infuse.jstr("Long text was cut to fit the picture")) }
+    o.finish()
+}

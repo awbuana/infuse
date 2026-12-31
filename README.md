@@ -134,3 +134,7 @@ CREATE TABLE orders(id serial PRIMARY KEY, customer text NOT NULL, item text NOT
 ```sh
 python3 e2e/run.py ./infuse
 ```
+
+## License
+
+[MIT](LICENSE)
